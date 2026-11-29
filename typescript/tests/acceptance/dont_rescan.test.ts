@@ -97,7 +97,7 @@ test("a: 10 wallets first pass vs one new wallet second pass", async () => {
   });
 
   await firstDone;
-  wallets!.stopWorker();
+  await wallets!.stopWorker();
 
   const diff1 = (t2 - t1) / 1000;
   console.log(`  [first pass] 10 wallets, 1000 blocks: ${diff1.toFixed(1)}s`);
@@ -165,7 +165,7 @@ test("a: 10 wallets first pass vs one new wallet second pass", async () => {
   });
 
   await secondDone;
-  wallets!.stopWorker();
+  await wallets!.stopWorker();
 
   const diff2 = (t4 - t3) / 1000;
   console.log(`  [second pass] 11 wallets (10 synced): ${diff2.toFixed(1)}s`);
