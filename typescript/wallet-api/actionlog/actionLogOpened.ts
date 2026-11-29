@@ -301,7 +301,9 @@ export class ActionLogOpened {
   }
 
   private async takeSidebarMetadata(watcher: { windowId: number; receive: ReceiveSidebarMetadata }) {
-    const metadata = await this.callExtensionBackground("takeSidebarMetadata", { windowId: watcher.windowId });
+    const take = () => this.callExtensionBackground("takeSidebarMetadata", { windowId: watcher.windowId });
+    // on a cold start the background may not listen yet. try once more after one second.
+    const metadata = await take().catch(() => new Promise((resolve) => setTimeout(resolve, 1000)).then(take));
     if (metadata != null && watcher === this.sidebarWatcher) await watcher.receive(metadata as SidebarMetadata);
   }
 
@@ -432,7 +434,6 @@ export class ActionLogOpened {
     if (!env?.kind) return {};
     const ctx = this.toolCtx();
     switch (env.kind) {
-      // native opening runs in the click; metadata stays on the existing command.
       case "openSidebar":
         if (env.payload != null) return this.handleSidebarMetadata(env.kind, env.payload, sender);
         this.openWalletUi(sender);

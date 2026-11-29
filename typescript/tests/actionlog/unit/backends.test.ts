@@ -98,6 +98,50 @@ test("a sidebar takes pending metadata on startup and takes new metadata only fo
   expect(messages).toHaveLength(3);
 });
 
+for (const missing of ["no-reply", "rejected"] as const) {
+  test(`a sidebar tries once more when the first metadata take finds no background (${missing})`, async () => {
+    const folder = await setup(`metadata-retry-${missing}`);
+    const firefox = missing === "rejected";
+    const messages: BusMessage[] = [];
+    const received: Record<string, unknown>[] = [];
+    const runtime = extensionRuntime(async (message) => {
+      messages.push(message);
+      if (messages.length > 1) return { ok: true, result: { route: "later" } };
+      if (firefox) throw new Error("Could not establish connection. Receiving end does not exist.");
+      return undefined;
+    }, firefox ? "moz-extension://wallet/" : "chrome-extension://wallet/");
+    const api = { runtime, windows: { getCurrent: async () => ({ id: 18 }) } };
+    browserGlobals.browser = firefox ? api : undefined;
+    browserGlobals.chrome = firefox ? undefined : api;
+    const log = await ActionLogOpened.create({ backendInstance: memoryBackend, extensionMessageBus: "ui" });
+    try {
+      await log.watchSidebarMetadata((metadata) => { received.push(metadata); });
+      expect(received).toEqual([{ route: "later" }]);
+      expect(messages).toHaveLength(2);
+    } finally {
+      await Bun.write(`${folder}/result.json`, JSON.stringify({ missing, messages, received }, null, 2));
+    }
+  });
+}
+
+test("a sidebar rejects when the second metadata take also fails", async () => {
+  const folder = await setup("metadata-retry-fails");
+  const messages: BusMessage[] = [];
+  const runtime = extensionRuntime(async (message) => {
+    messages.push(message);
+    return undefined;
+  }, "chrome-extension://wallet/");
+  browserGlobals.browser = undefined;
+  browserGlobals.chrome = { runtime, windows: { getCurrent: async () => ({ id: 18 }) } };
+  const log = await ActionLogOpened.create({ backendInstance: memoryBackend, extensionMessageBus: "ui" });
+  try {
+    await expect(log.watchSidebarMetadata(() => {})).rejects.toThrow("no reply from the extension bus for takeSidebarMetadata");
+    expect(messages).toHaveLength(2);
+  } finally {
+    await Bun.write(`${folder}/result.json`, JSON.stringify({ messages }, null, 2));
+  }
+});
+
 test("Firefox opens the native sidebar in the click and delivers metadata through the background bus", async () => {
   const extensionUrl = "moz-extension://wallet/";
   const sender = { url: `${extensionUrl}actionlog.html`, tab: { windowId: 18 } };
