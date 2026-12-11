@@ -186,6 +186,32 @@ export function sendToPort<K extends PortMessageKind>(
   port.postMessage({ kind, payload });
 }
 
+export type PortResult = { ok: boolean; error?: string; tx_hash?: string };
+// a disconnected port gives null. a timeout rejects.
+export function requestOnPort<K extends PortMessageKind>(port: ExtensionPort, kind: K, payload: PortMessageByKind[K]): Promise<PortResult | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (result: PortResult | null, error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      port.onMessage.removeListener?.(receive);
+      port.onDisconnect.removeListener?.(disconnected);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const receive = (message: unknown) => {
+      if (message && typeof message === "object" && "ok" in message && typeof message.ok === "boolean") finish(message as PortResult);
+    };
+    const disconnected = () => finish(null);
+    const timer = setTimeout(() => finish(null, new Error(`merchant ${kind} timed out`)), 15000);
+    port.onMessage.addListener(receive);
+    port.onDisconnect.addListener(disconnected);
+    try { sendToPort(port, kind, payload); }
+    catch { finish(null); }
+  });
+}
+
 export type ToolInvocationForValidate = {
   tool: { tool_id: string; payload: unknown };
   destination_domain: string;

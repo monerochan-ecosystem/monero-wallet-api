@@ -8,9 +8,10 @@ import {
   TOOL_MAGIC_STRING,
   getExtensionRuntime,
   sendToBackground,
-  sendToPort,
+  requestOnPort,
   type ExtensionBrowser,
   type ExtensionPort,
+  type PortResult,
   type ToolArm,
   type ToolInvocationForValidate,
   type ToolInvocationValidity,
@@ -283,7 +284,7 @@ async function execute_send(ctx: ToolWorkerContext, invocationId: string, args: 
 
   let sentByUs = false;
   let error: string | undefined;
-  let handover: Promise<HandoverResult | null> | undefined;
+  let handover: Promise<PortResult | null> | undefined;
   try {
     if (validity === "invalid") throw new Error("merchant address validation failed");
     if (!invo.no_check && validity !== "valid") throw new Error("merchant address validation timed out");
@@ -386,8 +387,6 @@ function sameMerchantPage(actual: string | undefined, expected: URL): boolean {
   } catch { return false; }
 }
 
-type HandoverResult = { ok: boolean; error?: string; tx_hash?: string };
-
 /** hands the saved signed transaction over again after a failed send or handover. */
 async function retry_handover(ctx: ToolWorkerContext, invocationId: string) {
   const invo = await ctx.log.invocation(invocationId);
@@ -399,7 +398,7 @@ async function retry_handover(ctx: ToolWorkerContext, invocationId: string) {
   const index = wallet?.tx_logs.findIndex((row) => row.invocationId === invocationId) ?? -1;
   const signed = wallet?.tx_logs[index]?.signed_tx;
   if (!wallet || !signed) return;
-  let handover: HandoverResult | null;
+  let handover: PortResult | null;
   try {
     await wallet.renewTransactionLock(index);
     handover = await deliverSignedTransaction(ctx, invocationId, wallet, index, signed);
@@ -433,31 +432,6 @@ function pageOrigin(url?: string): string | null {
   try { return new URL(String(url)).origin; } catch { return null; }
 }
 
-// a disconnected source port means the page is gone. only that case opens a replacement tab.
-function postHandover(port: ExtensionPort, delivery: Delivery): Promise<HandoverResult | null> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (result: HandoverResult | null, error?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      port.onMessage.removeListener?.(receive);
-      port.onDisconnect.removeListener?.(disconnected);
-      if (error) reject(error);
-      else resolve(result);
-    };
-    const receive = (message: unknown) => {
-      if (message && typeof message === "object" && "ok" in message && typeof message.ok === "boolean") finish(message as HandoverResult);
-    };
-    const disconnected = () => finish(null);
-    const timer = setTimeout(() => finish(null, new Error("merchant handover timed out")), 15000);
-    port.onMessage.addListener(receive);
-    port.onDisconnect.addListener(disconnected);
-    try { sendToPort(port, "handover", delivery); }
-    catch { finish(null); }
-  });
-}
-
 function handoverUrls(invo: InvocationState) {
   if (invo.toolId !== "001" || invo.valid !== "valid") return;
   const validation = invo.events.findLast((event) => event.type === "validate_result");
@@ -469,7 +443,7 @@ function handoverUrls(invo: InvocationState) {
 }
 
 /** posts the signed transaction from the merchant page that made the call, or from a new tab. */
-async function handover_transaction(ctx: ToolWorkerContext, invocationId: string, tx_as_hex: string): Promise<HandoverResult | null> {
+async function handover_transaction(ctx: ToolWorkerContext, invocationId: string, tx_as_hex: string): Promise<PortResult | null> {
   const invo = await ctx.log.invocation(invocationId);
   const urls = invo && handoverUrls(invo);
   if (!urls) return null;
@@ -483,7 +457,7 @@ async function handover_transaction(ctx: ToolWorkerContext, invocationId: string
       pageOrigin(sender.url) === pageOrigin(handoverUrl) &&
       (sameMerchantPage(sender.url, source) || sameMerchantPage(sender.url, page));
     const delivery = { handoverUrl, tx_as_hex };
-    let response = port && usable ? await postHandover(port, delivery) : null;
+    let response = port && usable ? await requestOnPort(port, "handover", delivery) : null;
     if (!response) {
       page.hash += `${page.hash ? "&" : ""}monerochan_handover=${invocationId}`;
       const tabId = await createTab(page.href);
@@ -494,7 +468,7 @@ async function handover_transaction(ctx: ToolWorkerContext, invocationId: string
         else await new Promise((resolve) => setTimeout(resolve, 100));
       }
       if (!replacement) throw new Error("merchant page did not connect");
-      response = await postHandover(replacement, delivery);
+      response = await requestOnPort(replacement, "handover", delivery);
     }
     if (response?.ok !== true) return { ok: false, error: response?.error || "merchant handover failed", tx_hash: response?.tx_hash };
     return { ok: true, tx_hash: response.tx_hash };
