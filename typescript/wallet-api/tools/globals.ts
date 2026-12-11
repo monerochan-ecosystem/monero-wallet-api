@@ -21,6 +21,7 @@ export type ExtensionMessageByKind = {
   execute: { invocationId: string; args?: Record<string, unknown> };
   dismiss: { invocationId: string };
   dismissNotice: { noticeId: string };
+  restore: InvocationState[];
   openSidebar: { metadata: Record<string, unknown>; windowId?: number } | null;
   takeSidebarMetadata: { windowId: number };
   sidebarMetadataChanged: { windowId: number };

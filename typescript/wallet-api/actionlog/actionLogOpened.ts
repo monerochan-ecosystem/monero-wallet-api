@@ -1,4 +1,5 @@
 import {
+  isActive,
   newEventId,
   nowTimestamp,
   type ActionLogBackend,
@@ -238,6 +239,21 @@ export class ActionLogOpened {
     await this.executeLocal(invocationId, args);
   }
 
+  /** writes the ended calls of an exported log that this log does not have yet. */
+  async restore(invocations: InvocationState[]): Promise<void> {
+    if (this.isUiBus()) {
+      await this.callExtensionBackground("restore", invocations);
+      return;
+    }
+    for (const invo of invocations) {
+      // an open request stays out: SEND on it could pay an old request again. a known call would get its events twice.
+      if (isActive(invo) || await this.invocation(invo.invocationId)) continue;
+      for (const event of invo.events) await this.backend.append(event);
+    }
+    await this.refreshUiCache();
+    this.broadcastActionLogChanged();
+  }
+
   getPort(invocationId: string): ExtensionPort | undefined {
     return this.ports.get(invocationId);
   }
@@ -327,7 +343,7 @@ export class ActionLogOpened {
     }
     if (this.bus !== "background") return false;
     return kind.startsWith("worker.") || [
-      "openSidebar", "takeSidebarMetadata", "toolCall", "dismiss", "execute", "dismissNotice",
+      "openSidebar", "takeSidebarMetadata", "toolCall", "dismiss", "execute", "dismissNotice", "restore",
       "shareViewkeyOK", "shareViewkeyFAILED",
     ].includes(kind);
   }
@@ -549,6 +565,12 @@ export class ActionLogOpened {
       case "dismissNotice": {
         const p = env.payload as { noticeId: string };
         await this.dismissNoticeLocal(p.noticeId);
+        return {};
+      }
+      case "restore": {
+        const extensionUrl = getExtensionRuntime()?.getURL("");
+        if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) throw new Error("restore requires an extension page");
+        await this.restore(env.payload as InvocationState[]);
         return {};
       }
       case "shareViewkeyOK": {

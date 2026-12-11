@@ -278,3 +278,46 @@ test("wallet cache messages preserve metadata amount values and revive wallet am
     changed_outputs: [{ output: { amount: 20000000000n }, change_reason: "added" }],
   }]);
 });
+
+test("an import from a ui page goes through the background, so a later background write keeps the history", async () => {
+  const folder = await setup("restore");
+  const call = (invocationId: string, ...types: ("session_start" | "execute_result" | "dismiss")[]) => types.map((type) =>
+    ({ type, invocationId, toolId: "001" as const, stage: "invoked" as const, ...(type === "execute_result" ? { ok: invocationId === "paid" } : {}) }));
+  const source = await ActionLogOpened.create({ backend: "sqlite", path: `${folder}/source.sqlite` });
+  for (const event of [...call("failed", "session_start", "execute_result"), ...call("paid", "session_start", "execute_result"),
+    ...call("request", "session_start"), ...call("known", "session_start", "dismiss")]) await source.append(event);
+  // the wallet file holds the calls as json
+  const exported = JSON.parse(JSON.stringify(source.invocations())) as ReturnType<typeof source.invocations>;
+
+  const extensionUrl = "chrome-extension://wallet/";
+  const sent: BusMessage[] = [];
+  const background = extensionRuntime(async (message) => { sent.push(message); }, extensionUrl);
+  browserGlobals.chrome = { runtime: background };
+  const path = `${folder}/target.sqlite`;
+  const backgroundLog = await ActionLogOpened.create({ backend: "sqlite", path, extensionMessageBus: "background" });
+  for (const event of exported.find((invo) => invo.invocationId === "known")!.events) await backgroundLog.append(event);
+  const runtime = extensionRuntime(async (message) => {
+    sent.push(message);
+    return background.receive(message.kind, message.payload, { url: `${extensionUrl}sidebar.html` });
+  }, extensionUrl);
+  browserGlobals.chrome = { runtime };
+  const ui = await ActionLogOpened.create({ backend: "sqlite", path, extensionMessageBus: "ui" });
+  sent.length = 0;
+
+  expect(await background.receive("restore", exported, { url: "https://merchant.example/checkout" })).toMatchObject({ error: expect.any(String) });
+  expect(await backgroundLog.invocation("paid")).toBeNull();
+  await ui.restore(exported);
+  // one change message for the whole import, not one for each event
+  expect(sent.filter((message) => message.kind === "actionLogChanged")).toHaveLength(1);
+  // retry handover writes a new result to an ended call
+  await backgroundLog.append({ type: "execute_result", invocationId: "failed", toolId: "001", stage: "executed", ok: true });
+
+  const reopened = await ActionLogOpened.create({ backend: "sqlite", path });
+  const types = async (id: string) => (await reopened.invocation(id))?.events.map((event) => event.type);
+  await Bun.write(`${folder}/result.json`, JSON.stringify({ sent, restored: reopened.invocations() }, null, 2));
+  expect(await types("failed")).toEqual(["session_start", "execute_result", "execute_result"]);
+  expect((await reopened.invocation("paid"))?.events).toEqual(exported.find((invo) => invo.invocationId === "paid")!.events);
+  // a known call does not get its events twice. an open request stays out: SEND on it could pay an old request again.
+  expect(await types("known")).toEqual(["session_start", "dismiss"]);
+  expect(await reopened.invocation("request")).toBeNull();
+});
