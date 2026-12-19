@@ -42,7 +42,7 @@ type BackgroundMessageResult =
   | { tx_logs: unknown }
   | void;
 
-type ExtensionMessageSender = { url?: string; tab?: { windowId?: number } };
+type ExtensionMessageSender = NonNullable<ExtensionPort["sender"]>;
 type SidebarMetadata = NonNullable<ExtensionMessageByKind["openSidebar"]>["metadata"];
 type ReceiveSidebarMetadata = (metadata: SidebarMetadata) => void | Promise<void>;
 
@@ -155,10 +155,10 @@ export class ActionLogOpened {
   }
 
   /** invoke and validate for one invocation id, in order. */
-  async toolCall(invo: ParsedMoneroToolInvocation): Promise<void> {
+  async toolCall(invo: ParsedMoneroToolInvocation, sender?: ExtensionMessageSender): Promise<void> {
     const id = invo.invocation_id;
     const prev = this.toolCallTail.get(id) ?? Promise.resolve();
-    const next = prev.then(() => this.applyToolCall(invo));
+    const next = prev.then(() => this.applyToolCall(invo, sender));
     this.toolCallTail.set(
       id,
       next.catch(() => {}),
@@ -167,16 +167,19 @@ export class ActionLogOpened {
   }
 
   /** first toolCall state transition: session_start invoked when no row. second state transition: validate_result validated if valid is not unverified. */
-  private async applyToolCall(invo: ParsedMoneroToolInvocation) {
+  private async applyToolCall(invo: ParsedMoneroToolInvocation, sender?: ExtensionMessageSender) {
     const w = armWorker(invo.tool.tool_id as ToolId);
-    const ctx = this.toolCtx();
-    const isNew = !(await this.invocation(invo.invocation_id));
-    if (isNew) {
+    if (!w) return;
+    const ctx = { ...this.toolCtx(), sender };
+    const current = await this.invocation(invo.invocation_id);
+    if (current && current.toolId !== invo.tool.tool_id) return;
+    w.invoke_check?.(ctx, invo, current);
+    if (!current) {
       // a new call takes over its permission category. older active calls of the same permission are dismissed
       await this.dismissOthersOfSamePermission(invo);
-      await w?.invoke_write?.(ctx, invo);
+      await w.invoke_write?.(ctx, invo);
     }
-    if (invo.valid !== "unverified") await w?.validate_write?.(ctx, invo);
+    if (invo.valid !== "unverified") await w.validate_write?.(ctx, invo);
   }
 
   /** only the newest active call per permission category stays open. */
@@ -443,11 +446,23 @@ export class ActionLogOpened {
     return this.mco;
   }
 
+  private requireExtensionSender(sender: ExtensionMessageSender | undefined, action: string) {
+    const extensionUrl = getExtensionRuntime()?.getURL("");
+    if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) {
+      throw new Error(`${action} requires an extension page`);
+    }
+    return sender;
+  }
+
   private async handleBackgroundMessage(
     env: { kind: ExtensionMessageKind; payload: unknown },
     sender?: ExtensionMessageSender,
   ): Promise<BackgroundMessageResult> {
     if (!env?.kind) return {};
+    if (env.kind.startsWith("worker.") || env.kind === "dismiss" || env.kind === "execute" ||
+      env.kind === "dismissNotice" || env.kind === "restore") {
+      this.requireExtensionSender(sender, env.kind);
+    }
     const ctx = this.toolCtx();
     switch (env.kind) {
       case "openSidebar":
@@ -546,7 +561,7 @@ export class ActionLogOpened {
         return { tx_logs: clean };
       }
       case "toolCall": {
-        await this.toolCall(env.payload as ParsedMoneroToolInvocation);
+        await this.toolCall(env.payload as ParsedMoneroToolInvocation, sender);
         return {};
       }
       case "dismiss": {
@@ -568,8 +583,6 @@ export class ActionLogOpened {
         return {};
       }
       case "restore": {
-        const extensionUrl = getExtensionRuntime()?.getURL("");
-        if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) throw new Error("restore requires an extension page");
         await this.restore(env.payload as InvocationState[]);
         return {};
       }
@@ -618,10 +631,8 @@ export class ActionLogOpened {
     payload: unknown,
     sender?: ExtensionMessageSender,
   ): BackgroundMessageResult {
-    const extensionUrl = getExtensionRuntime()?.getURL("");
-    if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) throw new Error("sidebar metadata requires an extension page");
+    const senderWindow = this.requireExtensionSender(sender, "sidebar metadata").tab?.windowId;
     const request = payload as ExtensionMessageByKind["openSidebar"];
-    const senderWindow = sender.tab?.windowId;
     const windowId = kind === "openSidebar" ? senderWindow : request?.windowId;
     if (windowId == null || !Number.isInteger(windowId) || windowId < 0) throw new Error("invalid sidebar window");
     if ((senderWindow != null && senderWindow !== windowId) || (request?.windowId != null && request.windowId !== windowId)) {

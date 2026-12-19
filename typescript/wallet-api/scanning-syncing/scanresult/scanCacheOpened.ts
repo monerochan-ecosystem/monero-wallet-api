@@ -1,6 +1,7 @@
 import {
   get_info,
   NodeUrl,
+  signMessage,
   signTransaction,
   ViewPair,
   type FeeEstimateResponse,
@@ -399,6 +400,12 @@ export class ScanCacheOpened {
     );
     if (!privateSpendKey) throw new Error("privateSpendKey not found in env");
     return await signTransaction(unsignedTx, privateSpendKey);
+  }
+  public async signMessage(message: string) {
+    const primary_address = this.primary_address;
+    const spend_key = readPrivateSpendKeyFromEnv(primary_address);
+    if (!spend_key) throw new Error("wallet has no private spend key");
+    return signMessage({ primary_address, spend_key, message });
   }
   public async getFeeEstimate(fee_circuit_breaker?: number) {
     const node = await NodeUrl.create(this.node_url);

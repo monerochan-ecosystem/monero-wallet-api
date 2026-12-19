@@ -1,6 +1,8 @@
+import { authorizeSignature, isChallenge, isSourcePage, requireSourcePage, validChallenge } from "./003";
 import type { ToolWorkerContext } from "../../actionlog/actionLogTypes";
 import {
   getExtensionRuntime,
+  postPageJson,
   sendToBackground,
   sendToPort,
   TOOL_MAGIC_STRING,
@@ -19,31 +21,40 @@ export type CreateAndShareViewOnlyWalletTool = {
 };
 export type CreateAndShareViewOnlyWalletToolPayload = {
   wallet_slot: number;
+  // optional tool 003 challenge: the share then also signs in.
+  challenge?: string;
 };
 
 function recognize_parse(
   args: string[],
 ): CreateAndShareViewOnlyWalletTool | null {
-  const wallet_slot = args[5];
-  if (wallet_slot && !isNaN(parseInt(wallet_slot))) {
-    return {
-      tool_id: "002",
-      payload: { wallet_slot: parseInt(wallet_slot) },
-    };
+  const slotArg = args[5];
+  if (!slotArg || !/^(?:0|[1-9]\d*)$/.test(slotArg)) return null;
+  const wallet_slot = Number(slotArg);
+  if (!Number.isSafeInteger(wallet_slot)) return null;
+  // optional tool 003 challenge: ..._slot_<n>_challenge_<challenge>
+  if (args.length === 6) return { tool_id: "002", payload: { wallet_slot } };
+  if (args.length === 8 && args[6] === "challenge" && isChallenge(args[7])) {
+    return { tool_id: "002", payload: { wallet_slot, challenge: args[7] } };
   }
   return null;
 }
 
 function make(payload: CreateAndShareViewOnlyWalletToolPayload): string {
   const wallet_slot = Number(payload.wallet_slot) || 0;
-  return `${TOOL_MAGIC_STRING}002_create_and_share_viewkey_slot_${wallet_slot}`;
+  const link = `${TOOL_MAGIC_STRING}002_create_and_share_viewkey_slot_${wallet_slot}`;
+  if (payload.challenge === undefined) return link;
+  if (!isChallenge(payload.challenge)) throw new Error("invalid view-key share challenge");
+  return `${link}_challenge_${payload.challenge}`;
 }
 
-/** valid if both domains are the same. */
+/** valid if both domains are the same. a challenge also needs the tool 003 link rules. */
 function validate_check(
   invo: ToolInvocationForValidate,
 ): ToolInvocationValidity {
   if (invo.tool.tool_id !== "002") return "unverified";
+  const { challenge } = invo.tool.payload as CreateAndShareViewOnlyWalletToolPayload;
+  if (challenge !== undefined && !validChallenge(invo, challenge)) return "invalid";
   if (invo.context_domain == invo.destination_domain) return "valid";
   return "invalid";
 }
@@ -74,14 +85,12 @@ async function shareViewKey002(
   const invo_link = new URL(link);
   const shareVKUrl = `${invo_link.origin}/monerochan002/`;
   try {
-    const result = await fetch(shareVKUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        viewkey: payload.viewkey,
-        primary_address: payload.primary_address,
-        wallet_slot: invo.tool.payload.wallet_slot,
-      }),
+    const result = await postPageJson(shareVKUrl, {
+      viewkey: payload.viewkey,
+      primary_address: payload.primary_address,
+      wallet_slot: invo.tool.payload.wallet_slot,
+      challenge: payload.challenge,
+      signature: payload.signature,
     });
     if (result.ok) {
       const data = (await result.json()) as ShareViewkeyResult;
@@ -113,20 +122,33 @@ async function shareViewKey002(
 }
 
 async function potentialSuccessRedirect002(
+  invocationId: string,
   payload: ShareViewkeyPayload,
 ): Promise<ShareViewkeyResult | undefined> {
   const shareVKresult = await shareViewKey002(payload);
-  if (shareVKresult.ok) {
-    if (shareVKresult.successUrl) {
-      window.location.href = shareVKresult.successUrl;
-      window.location.reload();
+  if (!shareVKresult.ok) return shareVKresult;
+  let target: URL | null = null;
+  if (shareVKresult.successUrl) {
+    try { target = new URL(shareVKresult.successUrl, window.location.href); }
+    catch { return { ok: false, successUrl: null, error: "invalid successUrl" }; }
+    if (target.origin !== window.location.origin || !/^https?:$/.test(target.protocol)) {
+      return { ok: false, successUrl: null, error: "cross-origin successUrl rejected" };
     }
-    return;
   }
-  return shareVKresult;
+  // send before navigating so unloading the document does not drop the completion message.
+  await sendToBackground("shareViewkeyOK", { invocationId }).catch(() => {});
+  if (target) {
+    // a reload cancels a real navigation. reload only when the document stays.
+    if (target.href.split("#")[0] === window.location.href.split("#")[0]) {
+      window.history.replaceState(null, "", target.href);
+      window.location.reload();
+    } else window.location.assign(target.href);
+  }
+  return;
 }
 
 function execute_deliver(invo: ToolInvocationForValidate) {
+  if (invo.valid !== "valid") return;
   const rt = getExtensionRuntime();
   if (!rt) return;
   const port = rt.connect({ name: invo.invocation_id });
@@ -139,15 +161,11 @@ function execute_deliver(invo: ToolInvocationForValidate) {
     const payload = m.payload;
     void (async () => {
       try {
-        const result = await potentialSuccessRedirect002(payload);
+        const result = await potentialSuccessRedirect002(invo.invocation_id, payload);
         if (result) {
           void sendToBackground("shareViewkeyFAILED", {
             ...payload,
             error: result.error,
-          }).catch(() => {});
-        } else {
-          void sendToBackground("shareViewkeyOK", {
-            invocationId: invo.invocation_id,
           }).catch(() => {});
         }
       } catch (e) {
@@ -278,6 +296,7 @@ function flatFromParsed(invo: ParsedMoneroToolInvocation) {
     invocationId: invo.invocation_id,
     toolId: "002" as const,
     wallet_slot: p.wallet_slot,
+    challenge: p.challenge,
     context_domain: invo.context_domain,
     destination_domain: invo.destination_domain,
     context_href: invo.context_href,
@@ -295,6 +314,8 @@ async function invoke_write(ctx: ToolWorkerContext, invo: ToolInvocationForValid
     type: "session_start",
     stage: "invoked",
     ...flat,
+    sourceTabId: ctx.sender?.tab?.id,
+    sourceDocumentId: ctx.sender?.documentId,
   });
 }
 
@@ -341,6 +362,7 @@ function invoFromOpen(
   invocationId: string,
   open: {
     wallet_slot?: number;
+    challenge?: string;
     destination_domain?: string;
     context_domain?: string;
     found_in?: "link" | "linkText";
@@ -353,7 +375,7 @@ function invoFromOpen(
   return {
     tool: {
       tool_id: "002",
-      payload: { wallet_slot: open.wallet_slot ?? 0 },
+      payload: { wallet_slot: open.wallet_slot ?? 0, challenge: open.challenge },
     },
     destination_domain: open.destination_domain ?? "",
     context_domain: open.context_domain ?? "",
@@ -379,7 +401,7 @@ async function accept_yes(
     ctx.log.invocations("active").find(
       (o) => o.invocationId === invocationId,
     ) ?? null;
-  if (!open) return;
+  if (!open || open.valid !== "valid") return;
   await ctx.log.append({
     type: "accept",
     stage: "accepted",
@@ -387,7 +409,7 @@ async function accept_yes(
   });
 }
 
-/** fourth toolCall state transition: execute_start executed. execute_error executed if no port. */
+/** fourth toolCall state transition: execute_start executed. execute_error if the port or the signature fails. */
 async function execute_run(
   ctx: ToolWorkerContext,
   invocationId: string,
@@ -397,11 +419,11 @@ async function execute_run(
     ctx.log.invocations("active").find(
       (o) => o.invocationId === invocationId,
     ) ?? null;
-  if (!open) return;
+  if (!open || open.valid !== "valid") return;
   const tool_invo = invoFromOpen(invocationId, open);
   const flat = flatFromParsed(tool_invo);
   const port = ctx.getPort(invocationId);
-  if (!port) {
+  if (!port || !isSourcePage(port.sender, open.context_domain, open.events[0])) {
     await ctx.log.append({
       type: "execute_error",
       stage: "executed",
@@ -411,11 +433,21 @@ async function execute_run(
     });
     return;
   }
-  sendToPort(port, "shareViewkey", {
+  const share = {
     viewkey: String(args.viewkey ?? ""),
     primary_address: String(args.primary_address ?? ""),
     tool_invo,
-  } as PortMessageByKind["shareViewkey"]);
+  } as PortMessageByKind["shareViewkey"];
+  if (open.challenge) try {
+    // a challenge makes the share a tool 003 sign-in too: the same message and signature.
+    share.challenge = open.challenge;
+    share.signature = await authorizeSignature(ctx, open.context_href!, open.challenge, share.primary_address);
+  } catch (error) {
+    // 002 refuses dismiss after accept. without this error the call could never close.
+    await ctx.log.append({ type: "execute_error", stage: "executed", ...flat, ok: false, error: error instanceof Error ? error.message : "sign-in failed" });
+    return;
+  }
+  sendToPort(port, "shareViewkey", share);
   await ctx.log.append({
     type: "execute_start",
     stage: "executed",
@@ -501,6 +533,7 @@ const tool002: ToolArm<
     execute_deliver,
   },
   worker: {
+    invoke_check: requireSourcePage,
     invoke_write,
     validate_write,
     accept_yes,

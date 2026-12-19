@@ -90,12 +90,24 @@ export * from "./keypairs-seeds/keypairs";
 export * from "./send-functionality/conversion";
 export * from "./send-functionality/inputSelection";
 export * from "./tools/monero-tools";
+import { verifyMessage } from "./keypairs-seeds/keypairs";
+import { authorizeMessage } from "./tools/calls/003";
 import { tools as contentTools } from "./tools/monero-tools";
 import { execute_route } from "./tools/calls/001-route";
 
 // the server route needs wallet code. keep it out of the content-script entry.
 export const tools = {
   ...contentTools,
+  "003": {
+    ...contentTools["003"],
+    counterparty: {
+      ...contentTools["003"].counterparty,
+      async verify(proof: { origin: string; challenge: string; primary_address: string; signature: string }) {
+        try { return await verifyMessage({ ...proof, message: authorizeMessage(proof) }); }
+        catch { return false; }
+      },
+    },
+  },
   "001": {
     ...contentTools["001"],
     counterparty: { ...contentTools["001"].counterparty, execute_route },
