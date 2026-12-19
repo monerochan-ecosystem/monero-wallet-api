@@ -3,10 +3,10 @@ import { checkoutMatches } from "../standard-checkout/payment";
 import { getCheckoutSessionByPrimaryId, getOpenTrackedSessions, saveCheckoutTrackers, type CheckoutSessionRow } from "../standard-checkout/db";
 
 export async function openCheckoutTrackers(
-  merchant: { node_url: string; primary_address: string; view_key: string },
+  node_url: string,
+  viewFor: (id: number) => Promise<ViewPair>,
   open = openTrackers,
 ) {
-  const view = await ViewPair.create(merchant.primary_address, merchant.view_key);
   const operations = new Map<number, Promise<unknown>>();
   let stopped = false;
   async function queue<T>(id: number, work: () => T | Promise<T>): Promise<T> {
@@ -17,11 +17,10 @@ export async function openCheckoutTrackers(
   }
   const restore = (id: number, saved: string) => {
     const data: TransactionTrackerState = JSON.parse(saved);
-    if (data.primary_address !== merchant.primary_address) throw new Error("tracker belongs to another wallet");
     return new TransactionTracker({ ...data, payment_id: id });
   };
   const many = await open({
-    node_url: merchant.node_url,
+    node_url,
     transactionTrackers: (await getOpenTrackedSessions()).map(({ id, tracker_state }) => restore(id, tracker_state)),
     notify: async (changed) => {
       const states = changed.map(tracker => {
@@ -47,7 +46,7 @@ export async function openCheckoutTrackers(
 
   function release(id: number, tracker: TransactionTracker) {
     if (tracker.data.state === "confirmed" && findTracker(id) === tracker) {
-      many.removeTracker({ payment_id: id, primary_address: merchant.primary_address });
+      many.removeTracker({ payment_id: id, primary_address: tracker.data.primary_address! });
     }
   }
 
@@ -71,7 +70,7 @@ export async function openCheckoutTrackers(
       if (row.paid_status) {
         if (existing) return Response.json({ ok: true, tx_hash: existing.data.tx_hash });
         // the wallet scanner can mark a checkout paid without a tracker.
-        const scan = view.scanTransaction({ tx_as_hex, payment_id: id });
+        const scan = (await viewFor(id)).scanTransaction({ tx_as_hex, payment_id: id });
         if (!checkoutMatches(scan, row)) {
           return Response.json({ ok: false, tx_hash: scan.tx_hash, error: "payment rejected" });
         }
@@ -80,7 +79,7 @@ export async function openCheckoutTrackers(
 
       const tracker = await many.new(existing ? active ?? many.addTracker(existing) : {
         tx_as_hex,
-        view_pair: view,
+        view_pair: await viewFor(id),
         payment_id: id,
         invoice_amount: convertAmountBigInt(row.amount),
         merchant_confirmations: row.required_confirmations,
@@ -98,7 +97,6 @@ export async function openCheckoutTrackers(
   }
 
   return {
-    makeIntegratedAddress: (paymentId: number) => view.makeIntegratedAddress(paymentId),
     // the full scan and send sequence is one operation for each checkout
     async handoverRequest(req: Request, row: CheckoutSessionRow | undefined): Promise<Response> {
       if (!row?.address) return Response.json({ ok: false, error: "unknown checkout" }, { status: 404 });

@@ -5,7 +5,7 @@ export const skeleton = await html`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>checkout</title></head>
 <body>${null}</body></html>`.build();
 
-const documentStyles = html`<style>
+export const documentStyles = html`<style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 1rem; background: #fafafa; color: #1a1a1a; font-family: Georgia, "Times New Roman", serif; line-height: 1.5; }
   main { max-width: 566px; margin: 0 auto; padding: 2rem; background: #fff; border: 1px solid #ddd; border-radius: 2px; box-shadow: 0 1px 3px #0001; }
