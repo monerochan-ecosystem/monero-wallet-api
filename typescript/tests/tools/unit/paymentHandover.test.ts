@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, test } from "bun:test";
-import { tools as contentTools, parseToolInvocation, checkToolInvocationValidity } from "../../../dist/tools/monero-tools";
-import { tools, ActionLogOpened, ActiveInvocations } from "../../../dist/xmr3";
+import { tools as contentTools, parseToolInvocation, parseToolLink, checkToolInvocationValidity } from "../../../dist/tools/monero-tools";
+import { tools, ActionLogOpened, ActiveInvocations, convertAmountBigInt, convertAmountBigIntThrows } from "../../../dist/xmr3";
 
 const address = "4".repeat(95);
 const origin = "https://merchant.example";
@@ -633,4 +633,22 @@ test("payer acceptance survives a failed outcome write and keeps handover retry 
       ok: false, sent: true, error: "outcome write failed",
     });
   } finally { await rig.close(); }
+});
+
+test("decimal XMR parser handles leading zeros and rejects negative or malformed amounts", () => {
+  expect(convertAmountBigInt("01.5")).toBe(1500000000000n);
+  expect(convertAmountBigInt("010")).toBe(10000000000000n);
+  expect(convertAmountBigInt("00.25")).toBe(250000000000n);
+  expect(convertAmountBigInt("1,5")).toBe(1500000000000n);
+  expect(convertAmountBigInt("1.")).toBe(1000000000000n);
+  expect(convertAmountBigInt(".5")).toBe(500000000000n);
+  expect(convertAmountBigInt("0")).toBe(0n);
+  expect(convertAmountBigIntThrows("01.5")).toBe(1500000000000n);
+  expect(convertAmountBigIntThrows("010")).toBe(10000000000000n);
+  for (const bad of ["-1.5", "-0.5", "+1", "1,000.5", "1.2.3", "", "   ", "abc", "1e5", "."]) {
+    expect(() => convertAmountBigIntThrows(bad)).toThrow();
+    expect(convertAmountBigInt(bad)).toBe(0n);
+  }
+  expect(parseToolLink(`monerochan001_amount_-1.5_address_${address}`)).toBeNull();
+  expect(parseToolLink(`monerochan001_amount_1.2.3_address_${address}`)).toBeNull();
 });

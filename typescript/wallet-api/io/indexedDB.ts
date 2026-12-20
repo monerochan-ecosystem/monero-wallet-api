@@ -1,4 +1,4 @@
-import { writeEnvLineToDotEnvRefresh } from "../keypairs-seeds/writeKeypairs";
+import { parseEnvValue, writeEnvLineToDotEnvRefresh } from "../keypairs-seeds/writeKeypairs";
 import type { BunFile, FileSink, Bun, TypedArray } from "./BunFileInterface";
 
 export type PossibleBunFileContent =
@@ -240,14 +240,15 @@ export async function readEnvIndexedDB() {
     .text()
     .catch(() => {})
     .then((c) => c || "");
-  const lines = content.split("\n");
+  const lines = content.split(/\r?\n/);
   const result: { [key: string]: string } = {};
   for (const line of lines) {
-    const keyValue = line.split("=");
-    const key = keyValue[0];
+    if (line.trimStart().startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
     if (!key) continue;
-    const value = keyValue[1];
-    result[key.trim()] = value?.trim();
+    result[key] = parseEnvValue(line.slice(eq + 1));
   }
 
   return result;
@@ -261,10 +262,12 @@ export async function readEnvIndexedDB() {
 export async function readEnvIndexedDBLine(key: string): Promise<string> {
   const file = Bun.file(".env");
   const content = await file.text();
-  const lines = content.split("\n");
+  const lines = content.split(/\r?\n/);
 
-  const idx = lines.findIndex((line) => line.startsWith(key.trim()));
-  return lines[idx].split("=")[1].trim();
+  const prefix = `${key.trim()}=`;
+  const found = lines.find((line) => line.trimStart().startsWith(prefix));
+  if (!found) return "";
+  return parseEnvValue(found.slice(found.indexOf("=") + 1));
 }
 
 export async function readdir(dirpath: string): Promise<string[]> {

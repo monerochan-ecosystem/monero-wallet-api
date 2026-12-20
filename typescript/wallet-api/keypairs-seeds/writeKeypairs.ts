@@ -98,6 +98,42 @@ export async function writeEnvLineToDotEnvRefresh(
   Bun.env[key.trim()] = value.trim();
 }
 
+export function parseEnvValue(raw: string): string {
+  const v = raw.trim();
+  if (v.length >= 2 && (v[0] === "'" || v[0] === '"' || v[0] === "`") && v.at(-1) === v[0]) {
+    const inner = v.slice(1, -1).replaceAll("\\$", "$");
+    return v[0] === '"' ? inner.replaceAll("\\r", "\r").replaceAll("\\n", "\n") : inner;
+  }
+  return v;
+}
+
+function formatEnvValue(value: string): string {
+  const v = value.trim();
+  const hasNewline = /[\r\n]/.test(v);
+  let formatted: string;
+  if (!hasNewline && !/[#$"'`]/.test(v)) {
+    formatted = v;
+  } else {
+    const escaped = v.replaceAll("$", "\\$");
+    if (escaped.endsWith("\\")) {
+      throw new Error("env value cannot end with backslash when quoting is required");
+    }
+    if (!hasNewline && !v.includes("'")) {
+      formatted = `'${escaped}'`;
+    } else if (!hasNewline && !v.includes("`")) {
+      formatted = `\`${escaped}\``;
+    } else if (!v.includes('"') && !/\\[rn\r\n]/.test(v)) {
+      formatted = `"${escaped.replaceAll("\r", "\\r").replaceAll("\n", "\\n")}"`;
+    } else {
+      throw new Error("env value cannot be safely represented in .env");
+    }
+  }
+  if (parseEnvValue(formatted) !== v) {
+    throw new Error("env value failed round-trip verification");
+  }
+  return formatted;
+}
+
 // assuming Bun.file + Bun.write are filled in or available natively,
 // this is also used by io/indexedDB.ts
 export async function writeEnvLineToDotEnv(
@@ -111,18 +147,24 @@ export async function writeEnvLineToDotEnv(
   //
   // we have to go through indexedDB just so the background worker has access to this.
   // (after waking up from an alarm or onmessage event)
+  const trimmedKey = key.trim();
+  if (!trimmedKey || /[\s=]/.test(trimmedKey)) {
+    throw new Error("invalid env key");
+  }
+  const prefix = `${trimmedKey}=`;
+  const entry = `${trimmedKey}=${formatEnvValue(value)}`;
   const file = Bun.file(path);
   const content = await file
     .text()
     .catch(() => {})
     .then((c) => c || "");
-  const lines = content.split("\n");
+  const lines = content.split(/\r?\n/);
 
-  const idx = lines.findIndex((line) => line.startsWith(key));
+  const idx = lines.findIndex((line) => line.trimStart().startsWith(prefix));
   const updatedLines =
     idx === -1
-      ? [...lines, `${key.trim()}=${value.trim()}`]
-      : lines.with(idx, `${key.trim()}=${value.trim()}`);
+      ? [...lines.filter((line) => line.length > 0), entry]
+      : lines.with(idx, entry);
 
   await atomicWrite(path, updatedLines.join("\n"));
 }

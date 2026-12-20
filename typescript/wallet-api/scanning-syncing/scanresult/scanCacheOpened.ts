@@ -31,6 +31,7 @@ import {
 } from "../../xmr3_common";
 import { ScanSettingsOpened } from "../../scansettings/scanSettingsOpened";
 import { ConnectionStatusOpened } from "../connectionStatusOpened";
+import { refreshEnvIndexedDB } from "../../io/indexedDB";
 import {
   ActionLogOpened,
   type ActionLogBackendKind,
@@ -1636,6 +1637,7 @@ export class ManyScanCachesOpened {
 
   // assumes stopWorker already ran (graceful shutdown + terminate)
   private async reloadWalletsAfterStop() {
+    await refreshEnvIndexedDB();
     await this._scanSettings.reload();
     this._wallets = (await ManyScanCachesOpened._buildWallets(
       this._scanSettings,

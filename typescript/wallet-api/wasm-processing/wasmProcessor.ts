@@ -47,6 +47,7 @@ export class WasmProcessor {
    * @see {@link writeToWasmMemory}
    */
   public writeArray = (ptr: number, len: number, arr: Uint8Array) => {
+    if (arr.byteLength !== len) throw new RangeError(`wasm input byte length mismatch: expected ${len}, got ${arr.byteLength}`);
     const view = this.tinywasi.getDataView();
 
     for (let i = 0; i < arr.length; i++) {
