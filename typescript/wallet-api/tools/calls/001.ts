@@ -262,7 +262,7 @@ async function execute_send(ctx: ToolWorkerContext, invocationId: string, args: 
     console.error("send with no invocation");
     return;
   }
-  if (invo.events.some((event) => event.type === "execute_start")) return;
+  if (invo.events.some((event) => event.type === "execute_start" || event.type === "execute_result")) return;
   const address = String(args.address ?? invo.address ?? "");
   const amount = String(args.amount ?? invo.amount ?? "");
   const wallet_to_send_from_pa = String(
@@ -537,10 +537,11 @@ const tool001: ToolArm<SendTransactionToolPayload, Tool001CounterpartyExtra> = {
     install: installDelivery,
   },
   worker: {
-    // a late address check cannot reopen a payment once execution starts.
+    // a late address check cannot reopen an ended payment or overwrite one once execution starts.
     should_apply_event: (current, event) =>
       event.type !== "validate_result" ||
-      !current.events.some((entry) => entry.type === "execute_start"),
+      (["session_start", "validate_result", "accept"].includes(current.lastType) &&
+        !current.events.some((entry) => entry.type === "execute_start")),
     invoke_write,
     validate_write,
     accept_yes,

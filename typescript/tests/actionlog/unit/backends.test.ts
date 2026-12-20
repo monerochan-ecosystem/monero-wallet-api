@@ -241,12 +241,29 @@ test("the wallet background refuses sidebar metadata from web pages and other wi
   const extensionUrl = "chrome-extension://wallet/";
   const background = extensionRuntime(async () => {}, extensionUrl);
   browserGlobals.chrome = { runtime: background };
-  await ActionLogOpened.create({ backendInstance: memoryBackend, extensionMessageBus: "background" });
+  const log = await ActionLogOpened.create({ backendInstance: memoryBackend, extensionMessageBus: "background" });
+  let mcoCalls = 0;
+  await log.bindMco({
+    wallets: [],
+    changeNodeUrl: async () => { mcoCalls++; },
+    makeSignSend: async () => { mcoCalls++; },
+  } as never);
   const webPage = { url: "https://merchant.example/checkout", tab: { windowId: 18 } };
   const actionLog = { url: `${extensionUrl}actionlog.html`, tab: { windowId: 18 } };
   const sidebar = { url: `${extensionUrl}sidebar.html` };
-  expect(await background.receive("openSidebar", { metadata: { route: "ignored" } }, webPage)).toMatchObject({ error: expect.any(String) });
-  expect(await background.receive("takeSidebarMetadata", { windowId: 18 }, webPage)).toMatchObject({ error: expect.any(String) });
+  for (const [kind, payload] of [
+    ["openSidebar", { metadata: { route: "ignored" } }],
+    ["takeSidebarMetadata", { windowId: 18 }],
+    ["worker.setNodeUrl", { node_url: "https://evil.node" }],
+    ["worker.makeSignSend", { primary_address: "p", payments: [] }],
+    ["execute", { invocationId: "id", args: {} }],
+    ["dismiss", { invocationId: "id" }],
+    ["dismissNotice", { noticeId: "id" }],
+  ] as const) {
+    expect(await background.receive(kind, payload, webPage)).toEqual({ error: expect.stringContaining("requires an extension page") });
+    expect(await background.receive(kind, payload, {})).toEqual({ error: expect.stringContaining("requires an extension page") });
+  }
+  expect(mcoCalls).toBe(0);
   expect(await background.receive("openSidebar", { metadata: { route: "wrong" }, windowId: 19 }, actionLog)).toMatchObject({ error: expect.any(String) });
   await background.receive("openSidebar", { metadata: { route: "first" } }, actionLog);
   await background.receive("openSidebar", { metadata: { route: "latest" } }, actionLog);
@@ -306,7 +323,13 @@ test("an import from a ui page goes through the background, so a later backgroun
 
   expect(await background.receive("restore", exported, { url: "https://merchant.example/checkout" })).toMatchObject({ error: expect.any(String) });
   expect(await backgroundLog.invocation("paid")).toBeNull();
-  await ui.restore(exported);
+  const crafted = { invocationId: "crafted", toolId: "001" as const, stage: "invoked" as const, lastType: "dismiss" as const, status: "dismissed" as const,
+    events: [{ id: "c1", timestamp: "1", type: "session_start" as const, stage: "invoked" as const, invocationId: "crafted", toolId: "001" as const }] };
+  const mismatch = { ...crafted, invocationId: "mismatch", lastType: "dismiss" as const,
+    events: [...call("other", "session_start", "dismiss").map((e, i) => ({ ...e, id: `m${i}`, timestamp: String(i + 1) }))] };
+  await expect(ui.restore([{} as never])).rejects.toThrow("invalid action log backup");
+  await expect(ui.restore([mismatch])).rejects.toThrow("invalid action log backup");
+  await ui.restore([...exported, crafted]);
   // one change message for the whole import, not one for each event
   expect(sent.filter((message) => message.kind === "actionLogChanged")).toHaveLength(1);
   // retry handover writes a new result to an ended call
@@ -320,4 +343,94 @@ test("an import from a ui page goes through the background, so a later backgroun
   // a known call does not get its events twice. an open request stays out: SEND on it could pay an old request again.
   expect(await types("known")).toEqual(["session_start", "dismiss"]);
   expect(await reopened.invocation("request")).toBeNull();
+  expect(await reopened.invocation("crafted")).toBeNull();
+  expect(await reopened.invocation("mismatch")).toBeNull();
+});
+
+test("reopening the action log ends interrupted accept and execute_start calls without touching open requests or a ui reader", async () => {
+  const folder = await setup("interrupted");
+  const path = `${folder}/actionlog.sqlite`;
+  const seeded = await ActionLogOpened.create({ backend: "sqlite", path });
+  const acceptSpendId = "00000000-0000-4000-8000-000000000000";
+  const spendId = "00000000-0000-4000-8000-000000000001";
+  const shareId = "00000000-0000-4000-8000-000000000002";
+  const authId = "00000000-0000-4000-8000-000000000003";
+  const openId = "ffffffff-ffff-4000-8000-ffffffffffff";
+  await seeded.append({ type: "session_start", stage: "invoked", invocationId: acceptSpendId, toolId: "001", timestamp: "2026-12-02T06:35:00.000Z", amount: "0.1", address: "payee-0", no_check: false, context_domain: "shop.example" });
+  await seeded.append({ type: "accept", stage: "accepted", invocationId: acceptSpendId, toolId: "001", timestamp: "2026-12-02T06:35:30.000Z", amount: "0.1", address: "payee-0", wallet_to_send_from_pa: "payer" });
+  await seeded.append({ type: "session_start", stage: "invoked", invocationId: spendId, toolId: "001", timestamp: "2026-12-02T06:36:00.000Z", amount: "0.0005", address: "payee-a", no_check: true, context_domain: "stasher.news" });
+  await seeded.append({ type: "accept", stage: "accepted", invocationId: spendId, toolId: "001", timestamp: "2026-12-02T06:37:00.000Z", amount: "0.0005", address: "payee-a", wallet_to_send_from_pa: "payer" });
+  await seeded.append({ type: "execute_start", stage: "executed", invocationId: spendId, toolId: "001", timestamp: "2026-12-02T06:37:01.000Z", amount: "0.0005", address: "payee-a", wallet_to_send_from_pa: "payer" });
+  await seeded.append({ type: "session_start", stage: "invoked", invocationId: shareId, toolId: "002", wallet_slot: 1, context_domain: "shop.example" });
+  await seeded.append({ type: "accept", stage: "accepted", invocationId: shareId, toolId: "002", wallet_slot: 1, context_domain: "shop.example" });
+  await seeded.append({ type: "session_start", stage: "invoked", invocationId: authId, toolId: "003", challenge: "42", context_domain: "shop.example" });
+  await seeded.append({ type: "validate_result", stage: "validated", invocationId: authId, toolId: "003", valid: "valid" });
+  await seeded.append({ type: "accept", stage: "accepted", invocationId: authId, toolId: "003", address: "payer" });
+  await seeded.append({ type: "execute_start", stage: "executed", invocationId: authId, toolId: "003" });
+  await seeded.append({ type: "session_start", stage: "invoked", invocationId: openId, toolId: "001", amount: "0.25", address: "payee-b" });
+  await seeded.append({ type: "validate_result", stage: "validated", invocationId: openId, toolId: "001", amount: "0.25", address: "payee-b", valid: "valid" });
+
+  const sent: BusMessage[] = [];
+  const runtime = extensionRuntime(async (message) => { sent.push(message); }, "chrome-extension://wallet/");
+  browserGlobals.chrome = { runtime };
+  // a ui page opening during a live background send must never close in-flight calls
+  const ui = await ActionLogOpened.create({ backend: "sqlite", path, extensionMessageBus: "ui" });
+  expect((await ui.invocation(acceptSpendId))?.lastType).toBe("accept");
+  expect((await ui.invocation(spendId))?.lastType).toBe("execute_start");
+  expect(ui.getActiveByPermissions(["spend"]).map((o) => o.invocationId)).toEqual([acceptSpendId, spendId, openId]);
+  expect(sent).toEqual([]);
+
+  const bg = await ActionLogOpened.create({ backend: "sqlite", path, extensionMessageBus: "background" });
+  expect(sent).toEqual([{ kind: "actionLogChanged", payload: null }]);
+  await runtime.receive("actionLogChanged", null);
+  expect(ui.getActiveByPermissions(["spend"]).map((o) => o.invocationId)).toEqual([openId]);
+  expect(bg.getActiveByPermissions(["spend"]).map((o) => o.invocationId)).toEqual([openId]);
+  expect(bg.getActiveByPermissions(["share_view"])).toEqual([]);
+  expect(bg.getActiveByPermissions(["authorize"])).toEqual([]);
+
+  const acceptSpend = await bg.invocation(acceptSpendId);
+  const spend = await bg.invocation(spendId);
+  const share = await bg.invocation(shareId);
+  const auth = await bg.invocation(authId);
+  expect(acceptSpend?.status).toBe("failed");
+  expect(acceptSpend?.lastType).toBe("execute_result");
+  expect(acceptSpend?.ok).toBe(false);
+  expect(acceptSpend?.error).toBe("send interrupted");
+  expect(spend?.status).toBe("failed");
+  expect(spend?.lastType).toBe("execute_result");
+  expect(spend?.ok).toBe(false);
+  expect(spend?.error).toBe("send interrupted");
+  expect(spend?.timestamp).toBe("2026-12-02T06:37:01.000Z");
+  expect(spend?.amount).toBe("0.0005");
+  expect(spend?.address).toBe("payee-a");
+  expect(spend?.wallet_to_send_from_pa).toBe("payer");
+  expect(spend?.events.at(-1)).toMatchObject({ type: "execute_result", stage: "executed", ok: false, sent: false, error: "send interrupted" });
+  expect(share?.status).toBe("failed");
+  expect(share?.error).toBe("interrupted");
+  expect(auth?.status).toBe("failed");
+  expect(auth?.error).toBe("interrupted");
+
+  // a late validate_result must not reopen a recovered accept row
+  await bg.append({ type: "validate_result", stage: "validated", invocationId: acceptSpendId, toolId: "001", valid: "valid" });
+  expect((await bg.invocation(acceptSpendId))?.status).toBe("failed");
+  expect((await bg.invocation(acceptSpendId))?.lastType).toBe("execute_result");
+  expect(bg.getActiveByPermissions(["spend"]).map((o) => o.invocationId)).toEqual([openId]);
+
+  sent.length = 0;
+  const again = await ActionLogOpened.create({ backend: "sqlite", path, extensionMessageBus: "background" });
+  expect(sent).toEqual([]);
+  expect((await again.invocation(spendId))?.events).toHaveLength(4);
+
+  // retry handover clears stale interruption error on ok:true, while explicit error on ok:true stays
+  await bg.append({ type: "execute_result", stage: "executed", invocationId: acceptSpendId, toolId: "001", ok: true, sent: true });
+  const retried = await bg.invocation(acceptSpendId);
+  expect(retried?.status).toBe("done");
+  expect(retried?.error).toBeUndefined();
+
+  await bg.append({ type: "execute_result", stage: "executed", invocationId: spendId, toolId: "001", ok: true, sent: true, error: "Failed to fetch" });
+  const handedOver = await bg.invocation(spendId);
+  expect(handedOver?.status).toBe("done");
+  expect(handedOver?.error).toBe("Failed to fetch");
+
+  await Bun.write(`${folder}/result.json`, JSON.stringify({ sent, active: bg.invocations("active"), acceptSpend, spend, share, auth, retried, handedOver }, null, 2));
 });

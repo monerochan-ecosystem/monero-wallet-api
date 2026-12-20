@@ -211,6 +211,7 @@ export function advanceInvo(
     next.wallet_to_send_from_pa = event.wallet_to_send_from_pa;
   if (event.ok !== undefined) next.ok = event.ok;
   if (event.error !== undefined) next.error = event.error;
+  else if (event.ok === true) delete next.error;
   return next;
 }
 

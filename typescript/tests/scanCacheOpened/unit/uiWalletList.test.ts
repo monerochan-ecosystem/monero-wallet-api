@@ -37,21 +37,21 @@ function runtime(role: string) {
   return {
     onMessage: { addListener: (listener: Listener) => listeners.get(role)!.push(listener) },
     onConnect: { addListener: () => {} },
-    getURL: (value: string) => value,
+    getURL: (value: string) => `chrome-extension://wallet/${value}`,
     sendMessage(message: Message) {
       messages.push({ from: role, kind: message.kind });
       const responses = [...listeners.keys()].filter((target) => target !== role)
-        .map((target) => deliver(target, message));
+        .map((target) => deliver(target, message, role));
       return responses.length ? Promise.race(responses) : Promise.resolve(undefined);
     },
   };
 }
 
-function deliver(role: string, message: Message): Promise<unknown> {
+function deliver(role: string, message: Message, from = "ui"): Promise<unknown> {
   const result = new Promise((resolve) => {
     const timer = setTimeout(() => resolve({ unhandled: message.kind }), 400);
     for (const listener of listeners.get(role) ?? []) {
-      context.run(role, () => listener(message, {}, (value) => {
+      context.run(role, () => listener(message, { url: `chrome-extension://wallet/${from}.html` }, (value) => {
         clearTimeout(timer);
         resolve(value);
       }));

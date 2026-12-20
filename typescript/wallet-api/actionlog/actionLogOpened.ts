@@ -1,4 +1,5 @@
 import {
+  advanceInvo,
   isActive,
   newEventId,
   nowTimestamp,
@@ -88,6 +89,7 @@ export class ActionLogOpened {
     const backend = await openBackend(options);
     const log = new ActionLogOpened(backend, options.onChange ?? null);
     log.bus = options.extensionMessageBus ?? null;
+    if (!log.isUiBus()) await log.recoverInterrupted();
     if (log.bus) log.installExtensionMessagebus();
     await log.refreshUiCache();
     return log;
@@ -108,6 +110,27 @@ export class ActionLogOpened {
     const ready = this.uiMessages.then(() => reloadWallets());
     this.uiMessages = ready.then(() => {}, () => {});
     return ready;
+  }
+
+  /** an accept or execute_start from a previous run cannot finish or be dismissed. */
+  private async recoverInterrupted() {
+    let changed = false;
+    for (const row of await this.backend.invocations("active")) {
+      if (row.lastType !== "accept" && row.lastType !== "execute_start") continue;
+      await this.backend.append({
+        id: newEventId(),
+        timestamp: typeof row.timestamp === "string" && row.timestamp ? row.timestamp : nowTimestamp(),
+        type: "execute_result",
+        stage: "executed",
+        invocationId: row.invocationId,
+        toolId: row.toolId,
+        ok: false,
+        ...(row.toolId === "001" ? { sent: false } : {}),
+        error: row.toolId === "001" ? "send interrupted" : "interrupted",
+      });
+      changed = true;
+    }
+    if (changed && this.bus === "background") this.broadcastActionLogChanged();
   }
 
   /** after a write, the invocation lists that the plates read. */
@@ -244,13 +267,19 @@ export class ActionLogOpened {
 
   /** writes the ended calls of an exported log that this log does not have yet. */
   async restore(invocations: InvocationState[]): Promise<void> {
+    if (!Array.isArray(invocations) || !invocations.every((invo) =>
+      invo && typeof invo.invocationId === "string" && Array.isArray(invo.events) && invo.events.length > 0 &&
+      invo.events.every((e) => e && typeof e === "object" && e.invocationId === invo.invocationId && typeof e.type === "string" && typeof e.toolId === "string"))) {
+      throw new Error("invalid action log backup");
+    }
     if (this.isUiBus()) {
       await this.callExtensionBackground("restore", invocations);
       return;
     }
     for (const invo of invocations) {
+      const reduced = invo.events.reduce<InvocationState | null>(advanceInvo, null);
       // an open request stays out: SEND on it could pay an old request again. a known call would get its events twice.
-      if (isActive(invo) || await this.invocation(invo.invocationId)) continue;
+      if (!reduced || isActive(reduced) || await this.invocation(invo.invocationId)) continue;
       for (const event of invo.events) await this.backend.append(event);
     }
     await this.refreshUiCache();
