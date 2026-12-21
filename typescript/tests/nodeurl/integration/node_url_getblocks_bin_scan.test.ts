@@ -9,7 +9,7 @@ beforeAll(async () => {
   await mkdir(TEST_DATA_DIR, { recursive: true });
 });
 
-const NODE_URL = "https://node.monero.fail";
+const NODE_URL = "https://node3.monerodevs.org:18089";
 const START_HEIGHT = 3160222;
 const FIXTURES_DIR = "tests/fixtures/node_url_getblocks_bin_scan";
 const FIXTURE_RESPONSE = `${FIXTURES_DIR}/getblocks.bin.plus30000.response`;

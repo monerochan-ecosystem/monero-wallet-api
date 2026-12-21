@@ -9,7 +9,7 @@ import {
 
 const OUT = "test-data/small_scan_packed";
 const SCAN_SETTINGS_PATH = `${OUT}/ScanSettings.json`;
-const NODE_URL = "https://node.monero.fail";
+const NODE_URL = "https://node3.monerodevs.org:18089";
 const START_HEIGHT = 3160222;
 const TARGET = START_HEIGHT + 10;
 
