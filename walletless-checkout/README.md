@@ -12,7 +12,7 @@ Install the dependencies.
 bun install
 ```
 
-Set the merchant address and private view key in `.env`.
+To keep a default merchant for `/newsession`, set its primary address and private view key in `.env`. You can also start with no merchant and sign up in the browser.
 
 ```dotenv
 MONERO_PRIMARY_ADDRESS=your_primary_address
@@ -25,6 +25,12 @@ Start the server and open `http://127.0.0.1:3006/newsession`.
 ```bash
 bun run start
 ```
+
+## Merchant sign-up and sign-in
+
+Use a browser wallet that supports [Tool 003](../mids/mid-0005.md). Open `/signup`, select a wallet slot and approve the view-key share in the wallet. The sign-up link carries a fresh challenge, so the wallet also returns the Tool 003 signature. A valid share registers the address or signs in to its existing account. `/login` uses Tool 003 to sign in without sharing the view key again. The checkout accepts each challenge once, within five minutes, and sets an HTTP-only session cookie.
+
+In `/dashboard`, set the confirmation count for new invoices and copy your public checkout link. Use HTTPS outside localhost. Behind a TLS proxy, set `CHECKOUT_ORIGIN` to the public HTTPS origin.
 
 ## `checkout.ts` overview
 

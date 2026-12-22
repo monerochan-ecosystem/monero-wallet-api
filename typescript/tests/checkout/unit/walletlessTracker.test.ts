@@ -61,8 +61,7 @@ async function setup(name: string, send?: (hex: string) => Promise<typeof accept
   });
   const view = new TestViewPair(scans);
   const scan = spyOn(view, "scanTransaction");
-  const create = spyOn(sdk.ViewPair, "create").mockResolvedValue(view);
-  for (const mock of [info, blocks, broadcast, scan, create]) restores.push(() => mock.mockRestore());
+  for (const mock of [info, blocks, broadcast, scan]) restores.push(() => mock.mockRestore());
   const open: typeof sdk.openTrackers = async (options = {}) => {
     many = await sdk.openTrackers({
       ...options, interval: 60_000,
@@ -74,8 +73,8 @@ async function setup(name: string, send?: (hex: string) => Promise<typeof accept
     return many;
   };
   const { openCheckoutTrackers } = await import("../../../../walletless-checkout/tracker");
-  const options = { node_url: "http://node", primary_address, view_key: "secret" };
-  let tracker = await openCheckoutTrackers(options, open);
+  const viewFor = async () => view;
+  let tracker = await openCheckoutTrackers("http://node", viewFor, open);
   const saved = async () => (await db.getCheckoutSessionBySessionId(row.session_id))[0];
   const state = async () => JSON.parse((await saved()).tracker_state!) as TransactionTrackerState;
   const payment = (hex: string, amount = "100000000000") => scans.set(hex, {
@@ -86,7 +85,7 @@ async function setup(name: string, send?: (hex: string) => Promise<typeof accept
     row, calls, scan, payment, handover, saved, state, tracker,
     mine: (hash?: string) => { top++; if (hash) payments.set(top, hash); },
     nodeDown: (down: boolean) => { nodeDown = down; },
-    restart: async () => { await tracker.stop(); tracker = await openCheckoutTrackers(options, open); },
+    restart: async (lookup = viewFor) => { await tracker.stop(); tracker = await openCheckoutTrackers("http://node", lookup, open); },
     current: () => tracker, many: () => many,
     inspect: async (extra = {}) => {
       await Bun.write(`${directory}/result.json`, JSON.stringify({ row: await saved(), calls, ...extra }, null, 2));
@@ -309,4 +308,15 @@ test("a checkout status refresh catches up after a failed tick", async () => {
   expect(current.tx_confirmations).toBe(1);
   expect(await t.state()).toMatchObject({ state: "in_block", confirmations: 1 });
   await t.inspect({ confirmations: current.tx_confirmations });
+});
+
+test("startup restores an open checkout when the view key of its merchant is missing", async () => {
+  const t = await setup("restore-without-view-key");
+  t.payment("a");
+  await t.handover("a");
+  const before = await t.state();
+  // an old checkout of a removed env merchant. its lookup throws.
+  await t.restart(async () => { throw new Error("Set the environment view key for this merchant."); });
+  expect(t.many().transactionTrackers.find(({ data }) => data.payment_id === t.row.id)?.data).toMatchObject({ state: "accepted", tx_hash: before.tx_hash });
+  await t.inspect({ restored: before });
 });

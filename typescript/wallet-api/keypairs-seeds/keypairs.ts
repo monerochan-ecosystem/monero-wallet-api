@@ -67,9 +67,59 @@
 // 4849   crypto::ElectrumWords::bytes_to_words(recovery_val, electrum_words, mnemonic_language);
 // https://github.com/monero-project/monero/blob/48ad374b0d6d6e045128729534dc2508e6999afe/src/simplewallet/simplewallet.cpp#L4849
 
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { bytesToHex, concatBytes, equalBytes, hexToBytes, numberToBytesBE } from "@noble/curves/utils.js";
+import { sha512 } from "@noble/hashes/sha2.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import { getMoneroWasmBytes } from "../wasm-processing/wasmLoader";
 import { WasmProcessor } from "../wasm-processing/wasmProcessor";
 export type SpendKey = string;
+const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+// spend public key bytes of a mainnet, testnet or stagenet primary address.
+// monero base58 turns each 11 chars into 8 bytes. the last 7 chars are 5 bytes.
+function spendPublicKey(primary_address: string) {
+  if (typeof primary_address !== "string" || primary_address.length !== 95) throw new Error("invalid primary address");
+  const bytes = new Uint8Array(69);
+  for (let block = 0; block < 9; block++) {
+    let value = 0n;
+    for (const character of primary_address.slice(block * 11, block * 11 + 11)) {
+      const digit = base58Alphabet.indexOf(character);
+      if (digit < 0) throw new Error("invalid primary address");
+      value = value * 58n + BigInt(digit);
+    }
+    // numberToBytesBE throws when the block value does not fit.
+    bytes.set(numberToBytesBE(value, block < 8 ? 8 : 5), block * 8);
+  }
+  if (![18, 53, 24].includes(bytes[0]) || !equalBytes(keccak_256(bytes.subarray(0, 65)).subarray(0, 4), bytes.subarray(65)))
+    throw new Error("invalid primary address");
+  return bytes.subarray(1, 33);
+}
+
+export async function signMessage({ primary_address, spend_key, message }: { primary_address: string; spend_key: SpendKey; message: string }): Promise<string> {
+  if (typeof message !== "string") throw new TypeError("message must be a string");
+  const { BASE, Fn } = ed25519.Point;
+  const secret = hexToBytes(spend_key);
+  const scalar = Fn.fromBytes(secret);
+  // multiply throws for 0 and for scalars >= l.
+  const publicKey = BASE.multiply(scalar).toBytes();
+  if (!equalBytes(publicKey, spendPublicKey(primary_address))) throw new Error("spend key does not match primary address");
+  // noble's sign only takes a seed, but a monero spend key is already the scalar, so these are the rfc 8032 sign steps.
+  // the tag keeps the nonce apart from standard ed25519 over the same key bytes. a shared nonce would leak the spend key.
+  const bytes = new TextEncoder().encode(message);
+  const prefix = sha512(concatBytes(new TextEncoder().encode("monero-wallet-api/signMessage/nonce/v1"), secret));
+  const r = Fn.create(bytesToBigInt(sha512(concatBytes(prefix, bytes))));
+  const R = BASE.multiply(r).toBytes();
+  const k = Fn.create(bytesToBigInt(sha512(concatBytes(R, publicKey, bytes))));
+  return bytesToHex(concatBytes(R, Fn.toBytes(Fn.add(r, Fn.mul(k, scalar)))));
+}
+
+export async function verifyMessage({ primary_address, message, signature }: { primary_address: string; message: string; signature: string }): Promise<boolean> {
+  try {
+    return typeof message === "string" && ed25519.verify(hexToBytes(signature), new TextEncoder().encode(message), spendPublicKey(primary_address), { zip215: false });
+  } catch { return false; }
+}
+
 export type Keypair = {
   spend_key: SpendKey;
   view_key: ViewPairJson;

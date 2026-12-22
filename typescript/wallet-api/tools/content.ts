@@ -1,5 +1,6 @@
-// do not import xmr3.ts (indexedDB top-level await). tools/monero-tools.ts is 001+002 only.
+// do not import xmr3.ts (indexedDB top-level await). tools/monero-tools.ts has only the tools.
 import {
+  TOOL_IDS_WITHOUT_DIRECT_OPEN,
   checkToolInvocationValidity,
   parseToolInvocation,
   tools,
@@ -77,7 +78,7 @@ export function deliverToolUrl(url: string): boolean {
     return false;
   }
   const invo = parseToolInvocation(href, "", { href, hostname } as Location);
-  if (!invo) return false;
+  if (!invo || TOOL_IDS_WITHOUT_DIRECT_OPEN.includes(invo.tool.tool_id)) return false;
   deliver(invo);
   return true;
 }

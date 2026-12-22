@@ -1,7 +1,7 @@
 import { SQL } from "bun";
 import type { TransactionTrackerState, TransactionStatus } from "@spirobel/monero-wallet-api";
 
-const sql = new SQL({
+export const sql = new SQL({
   adapter: "sqlite",
   filename: Bun.env.CHECKOUT_DB || "monero_payments.db",
   create: true,

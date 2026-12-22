@@ -1,4 +1,6 @@
 import {
+  advanceInvo,
+  isActive,
   newEventId,
   nowTimestamp,
   type ActionLogBackend,
@@ -41,7 +43,7 @@ type BackgroundMessageResult =
   | { tx_logs: unknown }
   | void;
 
-type ExtensionMessageSender = { url?: string; tab?: { windowId?: number } };
+type ExtensionMessageSender = NonNullable<ExtensionPort["sender"]>;
 type SidebarMetadata = NonNullable<ExtensionMessageByKind["openSidebar"]>["metadata"];
 type ReceiveSidebarMetadata = (metadata: SidebarMetadata) => void | Promise<void>;
 
@@ -87,6 +89,7 @@ export class ActionLogOpened {
     const backend = await openBackend(options);
     const log = new ActionLogOpened(backend, options.onChange ?? null);
     log.bus = options.extensionMessageBus ?? null;
+    if (!log.isUiBus()) await log.recoverInterrupted();
     if (log.bus) log.installExtensionMessagebus();
     await log.refreshUiCache();
     return log;
@@ -107,6 +110,27 @@ export class ActionLogOpened {
     const ready = this.uiMessages.then(() => reloadWallets());
     this.uiMessages = ready.then(() => {}, () => {});
     return ready;
+  }
+
+  /** an accept or execute_start from a previous run cannot finish or be dismissed. */
+  private async recoverInterrupted() {
+    let changed = false;
+    for (const row of await this.backend.invocations("active")) {
+      if (row.lastType !== "accept" && row.lastType !== "execute_start") continue;
+      await this.backend.append({
+        id: newEventId(),
+        timestamp: typeof row.timestamp === "string" && row.timestamp ? row.timestamp : nowTimestamp(),
+        type: "execute_result",
+        stage: "executed",
+        invocationId: row.invocationId,
+        toolId: row.toolId,
+        ok: false,
+        ...(row.toolId === "001" ? { sent: false } : {}),
+        error: row.toolId === "001" ? "send interrupted" : "interrupted",
+      });
+      changed = true;
+    }
+    if (changed && this.bus === "background") this.broadcastActionLogChanged();
   }
 
   /** after a write, the invocation lists that the plates read. */
@@ -154,10 +178,10 @@ export class ActionLogOpened {
   }
 
   /** invoke and validate for one invocation id, in order. */
-  async toolCall(invo: ParsedMoneroToolInvocation): Promise<void> {
+  async toolCall(invo: ParsedMoneroToolInvocation, sender?: ExtensionMessageSender): Promise<void> {
     const id = invo.invocation_id;
     const prev = this.toolCallTail.get(id) ?? Promise.resolve();
-    const next = prev.then(() => this.applyToolCall(invo));
+    const next = prev.then(() => this.applyToolCall(invo, sender));
     this.toolCallTail.set(
       id,
       next.catch(() => {}),
@@ -166,16 +190,19 @@ export class ActionLogOpened {
   }
 
   /** first toolCall state transition: session_start invoked when no row. second state transition: validate_result validated if valid is not unverified. */
-  private async applyToolCall(invo: ParsedMoneroToolInvocation) {
+  private async applyToolCall(invo: ParsedMoneroToolInvocation, sender?: ExtensionMessageSender) {
     const w = armWorker(invo.tool.tool_id as ToolId);
-    const ctx = this.toolCtx();
-    const isNew = !(await this.invocation(invo.invocation_id));
-    if (isNew) {
+    if (!w) return;
+    const ctx = { ...this.toolCtx(), sender };
+    const current = await this.invocation(invo.invocation_id);
+    if (current && current.toolId !== invo.tool.tool_id) return;
+    w.invoke_check?.(ctx, invo, current);
+    if (!current) {
       // a new call takes over its permission category. older active calls of the same permission are dismissed
       await this.dismissOthersOfSamePermission(invo);
-      await w?.invoke_write?.(ctx, invo);
+      await w.invoke_write?.(ctx, invo);
     }
-    if (invo.valid !== "unverified") await w?.validate_write?.(ctx, invo);
+    if (invo.valid !== "unverified") await w.validate_write?.(ctx, invo);
   }
 
   /** only the newest active call per permission category stays open. */
@@ -236,6 +263,27 @@ export class ActionLogOpened {
       return;
     }
     await this.executeLocal(invocationId, args);
+  }
+
+  /** writes the ended calls of an exported log that this log does not have yet. */
+  async restore(invocations: InvocationState[]): Promise<void> {
+    if (!Array.isArray(invocations) || !invocations.every((invo) =>
+      invo && typeof invo.invocationId === "string" && Array.isArray(invo.events) && invo.events.length > 0 &&
+      invo.events.every((e) => e && typeof e === "object" && e.invocationId === invo.invocationId && typeof e.type === "string" && typeof e.toolId === "string"))) {
+      throw new Error("invalid action log backup");
+    }
+    if (this.isUiBus()) {
+      await this.callExtensionBackground("restore", invocations);
+      return;
+    }
+    for (const invo of invocations) {
+      const reduced = invo.events.reduce<InvocationState | null>(advanceInvo, null);
+      // an open request stays out: SEND on it could pay an old request again. a known call would get its events twice.
+      if (!reduced || isActive(reduced) || await this.invocation(invo.invocationId)) continue;
+      for (const event of invo.events) await this.backend.append(event);
+    }
+    await this.refreshUiCache();
+    this.broadcastActionLogChanged();
   }
 
   getPort(invocationId: string): ExtensionPort | undefined {
@@ -327,7 +375,7 @@ export class ActionLogOpened {
     }
     if (this.bus !== "background") return false;
     return kind.startsWith("worker.") || [
-      "openSidebar", "takeSidebarMetadata", "toolCall", "dismiss", "execute", "dismissNotice",
+      "openSidebar", "takeSidebarMetadata", "toolCall", "dismiss", "execute", "dismissNotice", "restore",
       "shareViewkeyOK", "shareViewkeyFAILED",
     ].includes(kind);
   }
@@ -427,11 +475,23 @@ export class ActionLogOpened {
     return this.mco;
   }
 
+  private requireExtensionSender(sender: ExtensionMessageSender | undefined, action: string) {
+    const extensionUrl = getExtensionRuntime()?.getURL("");
+    if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) {
+      throw new Error(`${action} requires an extension page`);
+    }
+    return sender;
+  }
+
   private async handleBackgroundMessage(
     env: { kind: ExtensionMessageKind; payload: unknown },
     sender?: ExtensionMessageSender,
   ): Promise<BackgroundMessageResult> {
     if (!env?.kind) return {};
+    if (env.kind.startsWith("worker.") || env.kind === "dismiss" || env.kind === "execute" ||
+      env.kind === "dismissNotice" || env.kind === "restore") {
+      this.requireExtensionSender(sender, env.kind);
+    }
     const ctx = this.toolCtx();
     switch (env.kind) {
       case "openSidebar":
@@ -530,7 +590,7 @@ export class ActionLogOpened {
         return { tx_logs: clean };
       }
       case "toolCall": {
-        await this.toolCall(env.payload as ParsedMoneroToolInvocation);
+        await this.toolCall(env.payload as ParsedMoneroToolInvocation, sender);
         return {};
       }
       case "dismiss": {
@@ -549,6 +609,10 @@ export class ActionLogOpened {
       case "dismissNotice": {
         const p = env.payload as { noticeId: string };
         await this.dismissNoticeLocal(p.noticeId);
+        return {};
+      }
+      case "restore": {
+        await this.restore(env.payload as InvocationState[]);
         return {};
       }
       case "shareViewkeyOK": {
@@ -596,10 +660,8 @@ export class ActionLogOpened {
     payload: unknown,
     sender?: ExtensionMessageSender,
   ): BackgroundMessageResult {
-    const extensionUrl = getExtensionRuntime()?.getURL("");
-    if (!extensionUrl || !sender?.url?.startsWith(extensionUrl)) throw new Error("sidebar metadata requires an extension page");
+    const senderWindow = this.requireExtensionSender(sender, "sidebar metadata").tab?.windowId;
     const request = payload as ExtensionMessageByKind["openSidebar"];
-    const senderWindow = sender.tab?.windowId;
     const windowId = kind === "openSidebar" ? senderWindow : request?.windowId;
     if (windowId == null || !Number.isInteger(windowId) || windowId < 0) throw new Error("invalid sidebar window");
     if ((senderWindow != null && senderWindow !== windowId) || (request?.windowId != null && request.windowId !== windowId)) {

@@ -381,7 +381,7 @@ test("a: 3-of-5 escrow DKG group key, customer wallet spends tx into the escrow 
   expect(sendResult.overspend).toBe(false);
   expect(sendResult.too_big).toBe(false);
   //STOP CUSTOMER WALLET SYNC
-  customer_sync.wallets.stopWorker();
+  await customer_sync.wallets.stopWorker();
 
   Bun.env[`vk${escrow_address.mainnet_primary}`] = merchant_escrow_viewpair_sk;
   // now we add the escrow wallet to scansettings
@@ -444,7 +444,7 @@ test("a: 3-of-5 escrow DKG group key, customer wallet spends tx into the escrow 
 
   await generateBlocks(customerWallet.primary_address, TX_BLOCKS);
   await postTxSyncPromise;
-  wallets?.stopWorker();
+  await wallets?.stopWorker();
 }, 220000);
 
 test("b: 7 days have passed, merchant sends escrow tx, signs together with arbitrator", async () => {
@@ -457,6 +457,7 @@ test("b: 7 days have passed, merchant sends escrow tx, signs together with arbit
   if (!escrowWallet)
     throw new Error("escrowWallet not found, run test a: first");
 
+  escrowWallet.decoyRetry = true;
   console.log("escrowWallet", escrowWallet.spendableInputs());
   console.log("current height", escrowWallet.current_height);
   const unsigned_tx_hex = await escrowWallet.sweepToExternalWallet(
@@ -572,5 +573,5 @@ test("b: 7 days have passed, merchant sends escrow tx, signs together with arbit
   // merchantWallet already found above
   console.log("merchant balance:", merchantWallet.amount.toString());
   expect(merchantWallet.amount).toBeGreaterThan(0n);
-  wallets?.stopWorker();
+  await wallets?.stopWorker();
 }, 120000);

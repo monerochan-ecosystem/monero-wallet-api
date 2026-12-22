@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
-import { makeTestKeyPair } from "../../../dist/xmr3";
+import { makeTestKeyPair, signMessage, ViewPair } from "../../../dist/xmr3";
 
 const run = Bun.env.RUN_WALLETLESS_REGTEST === "1" ? test : test.skip;
 const directory = resolve("test-data/walletless-checkout-functional");
@@ -368,3 +368,133 @@ run("walletless HTTP checkout follows handed-over payments with get_block throug
     proxy.stop(true);
   }
 }, { timeout: 270000 });
+
+test("walletless merchant registration, authorization, and checkout settings use the same browser session", async () => {
+  const dir = resolve("test-data/walletless-checkout-authorize");
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+  const port = await freePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const merchant = await makeTestKeyPair();
+  const other = await makeTestKeyPair();
+  const address = merchant.view_key.mainnet_primary;
+  const otherAddress = other.view_key.mainnet_primary;
+  const server = Bun.spawn([process.execPath, resolve("../walletless-checkout/checkout.ts")], {
+    cwd: dir, stdin: "ignore", stdout: Bun.file(`${dir}/stdout.log`), stderr: Bun.file(`${dir}/stderr.log`),
+    env: { ...Bun.env, NODE_ENV: "production", CHECKOUT_DB: "checkout.sqlite", CHECKOUT_PORT: String(port),
+      MONERO_PRIMARY_ADDRESS: "", MONERO_VIEW_KEY: "", MONERO_NODE_URL: origin, REQUIRED_CONFIRMATIONS: "10", CHECKOUT_ORIGIN: "" },
+  });
+  const get = (path: string, cookie = "") => fetch(origin + path, { headers: { cookie }, redirect: "manual" });
+  const send = (path: string, cookie: string, body: unknown, site = origin) =>
+    fetch(origin + path, { method: "POST", headers: { cookie, origin: site, "Content-Type": "application/json" },
+      body: JSON.stringify(body), redirect: "manual" });
+  const cookieOf = (r: Response) => r.headers.get("set-cookie")?.split(";")[0] || "";
+  const share = { primary_address: address, viewkey: merchant.view_key.view_key, wallet_slot: 0 };
+  try {
+    await Promise.race([waitFor(async () => (await get("/")).ok),
+      server.exited.then(code => { throw new Error("checkout exited with code " + code); })]);
+    expect((await get("/dashboard")).status).toBe(303);
+    expect((await get("/newsession")).headers.get("location")).toBe("/signup");
+    const page = await get("/signup");
+    expect(page.status).toBe(200);
+    const signupHtml = await page.text();
+    const shareChallenge = /monerochan002_create_and_share_viewkey_slot_0_challenge_([0-9]+)"/.exec(signupHtml)![1]!;
+    // sign-up and sign-in sign the same tool 003 message.
+    const proof = async (pair: typeof merchant, challenge: string, site = origin) => {
+      const primary_address = pair.view_key.mainnet_primary;
+      return { primary_address, challenge, signature: await signMessage({ primary_address, spend_key: pair.spend_key,
+        message: `monerochan003\n${site}\n${primary_address}\n${challenge}` }) };
+    };
+    const shareProof = async (pair: typeof merchant, wallet_slot: number, challenge: string) =>
+      ({ ...await proof(pair, challenge), viewkey: pair.view_key.view_key, wallet_slot });
+    const signedShare = await shareProof(merchant, 0, shareChallenge);
+    const signup = cookieOf(page);
+    expect(page.headers.get("set-cookie")).toContain("HttpOnly");
+    expect(page.headers.get("set-cookie")).toContain("SameSite=Strict");
+    expect(page.headers.get("cache-control")).toContain("no-store");
+    const register = (cookie: string, body: unknown = signedShare, site?: string) => send("/monerochan002/", cookie, body, site);
+    expect((await register("")).ok).toBe(false);
+    expect((await register(signup, signedShare, "https://another.example")).ok).toBe(false);
+    expect((await register(signup, { ...signedShare, viewkey: other.view_key.view_key })).ok).toBe(false);
+    expect((await register(signup, share)).ok).toBe(false);
+    expect((await register(signup, { ...signedShare, signature: "00".repeat(64) })).ok).toBe(false);
+    const receipt = await register(signup);
+    expect(await receipt.json()).toMatchObject({ ok: true, successUrl: "/dashboard" });
+    const account = cookieOf(receipt);
+    expect(account).not.toBe(signup);
+    expect((await get("/dashboard", signup)).status).toBe(303);
+    expect(await (await get("/dashboard", account)).text()).toContain(address);
+    expect((await register(signup)).ok).toBe(false);
+    const freshShare = await get("/signup");
+    const freshChallenge = /_challenge_([0-9]+)"/.exec(await freshShare.text())![1]!;
+    expect((await register(cookieOf(freshShare), signedShare)).ok).toBe(false);
+    const repeated = await register(cookieOf(freshShare), await shareProof(merchant, 0, freshChallenge));
+    expect(repeated.ok).toBe(true);
+    expect(await (await get("/dashboard", cookieOf(repeated))).text()).toContain(address);
+    const second = await get("/signup?slot=1");
+    const secondChallenge = /monerochan002_create_and_share_viewkey_slot_1_challenge_([0-9]+)"/.exec(await second.text())![1]!;
+    const secondReceipt = await register(cookieOf(second), await shareProof(other, 1, secondChallenge));
+    expect(secondReceipt.ok).toBe(true);
+
+    const save = (cookie: string, formOrigin: string) => fetch(origin + "/dashboard", { method: "POST", redirect: "manual",
+      headers: { cookie, origin: formOrigin }, body: new URLSearchParams({ confirmations: "4", primary_address: otherAddress }) });
+    expect((await save("", origin)).status).toBe(403);
+    expect((await save(account, "https://another.example")).status).toBe(403);
+    expect((await save(account, origin)).status).toBe(303);
+    const again = await get("/signup");
+    const againChallenge = /_challenge_([0-9]+)"/.exec(await again.text())![1]!;
+    expect((await register(cookieOf(again), { ...share, challenge: againChallenge })).ok).toBe(false);
+    const againReceipt = await register(cookieOf(again), await shareProof(merchant, 0, againChallenge));
+    expect(againReceipt.ok).toBe(true);
+    expect(await (await get("/dashboard", cookieOf(againReceipt))).text()).toContain('value="4"');
+    const invoice = await get("/newsession?wallet=" + address);
+    const secondInvoice = await get("/newsession?wallet=" + otherAddress);
+    expect(invoice.status).toBe(303);
+    expect(secondInvoice.status).toBe(303);
+    const firstId = new URL(invoice.headers.get("location")!, origin).searchParams.get("checkoutId")!;
+    const secondId = new URL(secondInvoice.headers.get("location")!, origin).searchParams.get("checkoutId")!;
+    const db = new Database(`${dir}/checkout.sqlite`);
+    try {
+      const findInvoice = (id: string) => db.query("SELECT required_confirmations AS confirmations, address FROM checkout_session WHERE session_id = ?").get(id) as {confirmations: number; address: string};
+      expect(findInvoice(firstId).confirmations).toBe(4);
+      expect(findInvoice(secondId).confirmations).toBe(10);
+      const row = db.query("SELECT id FROM checkout_session WHERE session_id = ?").get(firstId) as { id: number };
+      expect(findInvoice(firstId).address).toBe((await ViewPair.create(address, share.viewkey)).makeIntegratedAddress(row.id));
+
+      expect((await send("/logout", account, {})).status).toBe(303);
+      expect((await get("/dashboard", account)).status).toBe(303);
+      const challenge = async () => {
+        const res = await get("/login");
+        const match = /monerochan003_authorize_([0-9]+)"/.exec(await res.text());
+        expect(match).toBeTruthy();
+        return { challenge: match![1], cookie: cookieOf(res) };
+      };
+      const first = await challenge();
+      const another = await challenge();
+      expect(first.challenge).not.toBe(another.challenge);
+      const body = await proof(merchant, first.challenge);
+      const login = (cookie: string, proof: unknown) => send("/monerochan003/", cookie, proof);
+      expect((await login(another.cookie, body)).ok).toBe(false);
+      expect((await send("/monerochan003/", first.cookie, body, "https://another.example")).ok).toBe(false);
+      expect((await login(first.cookie, await proof(merchant, first.challenge, "https://another.example"))).ok).toBe(false);
+      expect((await login(first.cookie, { ...body, primary_address: otherAddress })).ok).toBe(false);
+      const unregistered = await challenge();
+      expect((await login(unregistered.cookie, await proof(await makeTestKeyPair(), unregistered.challenge))).ok).toBe(false);
+      // a wallet with no account does not use up the challenge. the same challenge still signs in a merchant.
+      expect((await login(unregistered.cookie, await proof(merchant, unregistered.challenge))).ok).toBe(true);
+      const attempts = await Promise.all([login(first.cookie, body), login(first.cookie, body)]);
+      expect(attempts.filter(r => r.ok)).toHaveLength(1);
+      const approved = attempts.find(r => r.ok)!;
+      expect(await approved.json()).toEqual({ ok: true, successUrl: "/dashboard" });
+      const dashboard = await (await get("/dashboard", cookieOf(approved))).text();
+      expect(dashboard).toContain(address);
+      expect(dashboard).not.toContain(otherAddress);
+      expect(dashboard).not.toContain(share.viewkey);
+      expect((await login(first.cookie, body)).ok).toBe(false);
+      db.run("UPDATE merchant_session SET expires = 0 WHERE challenge = ?", [another.challenge]);
+      expect((await login(another.cookie, await proof(merchant, another.challenge))).ok).toBe(false);
+      await Bun.write(`${dir}/result.json`, JSON.stringify({ confirmations: [findInvoice(firstId).confirmations, findInvoice(secondId).confirmations],
+        simultaneousApprovals: attempts.filter(r => r.ok).length, signedIn: dashboard.includes(address) }));
+    } finally { db.close(); }
+  } finally { await stop(server); }
+}, 40000);

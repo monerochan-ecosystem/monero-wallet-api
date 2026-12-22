@@ -7,6 +7,8 @@ import {
 } from "./globals";
 import tool001 from "./calls/001";
 import tool002 from "./calls/002";
+import tool003 from "./calls/003";
+export { authorizeWallets } from "./calls/003";
 import { publicSuffixRules } from "./public-suffix-list";
 
 const publicSuffixSet = new Set<string>(publicSuffixRules);
@@ -31,6 +33,7 @@ export type { ExtensionRuntime, ExtensionBrowser } from "./globals";
 export const tools = {
   "001": tool001,
   "002": tool002,
+  "003": tool003,
 } as const satisfies Record<string, ToolArm<any>>;
 
 export type ToolId = keyof typeof tools;
@@ -38,7 +41,7 @@ export const TOOL_IDS = Object.keys(tools) as ToolId[];
 
 // tool calls that cannot be started from a tool link. the content script port
 // carries the rest of the exchange, so the page that made the call has to stay.
-export const TOOL_IDS_WITHOUT_DIRECT_OPEN: ToolId[] = ["002"];
+export const TOOL_IDS_WITHOUT_DIRECT_OPEN: ToolId[] = ["002", "003"];
 
 export function getToolUiByPermissions(
   permissions: ToolPermission[],

@@ -21,6 +21,7 @@ export type ExtensionMessageByKind = {
   execute: { invocationId: string; args?: Record<string, unknown> };
   dismiss: { invocationId: string };
   dismissNotice: { noticeId: string };
+  restore: InvocationState[];
   openSidebar: { metadata: Record<string, unknown>; windowId?: number } | null;
   takeSidebarMetadata: { windowId: number };
   sidebarMetadataChanged: { windowId: number };
@@ -83,7 +84,7 @@ export type ExtensionMessageByKind = {
 
 export type ExtensionMessageKind = keyof ExtensionMessageByKind;
 
-export type ToolPermission = "spend" | "share_view";
+export type ToolPermission = "spend" | "share_view" | "authorize";
 
 // phrases for wallet ui views, part of tool definition
 export type ToolNotice = {
@@ -105,7 +106,7 @@ export type ToolUiCopy = {
 
 export type ExtensionPort = {
   name: string;
-  sender?: { tab?: { id?: number }; frameId?: number; url?: string };
+  sender?: { tab?: { id?: number; windowId?: number }; frameId?: number; documentId?: string; url?: string };
   postMessage: (msg: unknown) => void;
   disconnect: () => void;
   onMessage: { addListener: (cb: (msg: unknown) => void) => void; removeListener?: (cb: (msg: unknown) => void) => void };
@@ -161,9 +162,22 @@ export function sendToBackground<K extends ExtensionMessageKind>(
   return rt.sendMessage({ kind, payload });
 }
 
+export function postPageJson(url: string | URL, body: unknown): Promise<Response> {
+  // firefox mv2 content scripts fetch as the extension. the sandbox keeps the page's bound fetch on content.
+  const firefox = getExtensionRuntime()?.getURL?.("")?.startsWith("moz-extension://");
+  const pageFetch: typeof fetch = (firefox && Object.getOwnPropertyDescriptor(globalThis, "content")?.value?.fetch) || fetch;
+  return pageFetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+}
+
 export type PortMessageByKind = {
+  authorize: { challenge: string; primary_address: string; signature: string };
   handover: { handoverUrl: string; tx_as_hex: string };
   shareViewkey: {
+    challenge?: string;
+    signature?: string;
     viewkey: string;
     primary_address: string;
     tool_invo: {
@@ -184,6 +198,32 @@ export function sendToPort<K extends PortMessageKind>(
   payload: PortMessageByKind[K],
 ): void {
   port.postMessage({ kind, payload });
+}
+
+export type PortResult = { ok: boolean; error?: string; tx_hash?: string };
+// a disconnected port gives null. a timeout rejects.
+export function requestOnPort<K extends PortMessageKind>(port: ExtensionPort, kind: K, payload: PortMessageByKind[K]): Promise<PortResult | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (result: PortResult | null, error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      port.onMessage.removeListener?.(receive);
+      port.onDisconnect.removeListener?.(disconnected);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const receive = (message: unknown) => {
+      if (message && typeof message === "object" && "ok" in message && typeof message.ok === "boolean") finish(message as PortResult);
+    };
+    const disconnected = () => finish(null);
+    const timer = setTimeout(() => finish(null, new Error(`merchant ${kind} timed out`)), 15000);
+    port.onMessage.addListener(receive);
+    port.onDisconnect.addListener(disconnected);
+    try { sendToPort(port, kind, payload); }
+    catch { finish(null); }
+  });
 }
 
 export type ToolInvocationForValidate = {
@@ -212,6 +252,12 @@ export type ToolContentZone<TPayload = unknown> = {
 };
 
 export type ToolWorkerZone = {
+  /** check an incoming toolCall before dismissing existing active calls or writing events. */
+  invoke_check?: (
+    ctx: ToolWorkerContext,
+    invo: ToolInvocationForValidate,
+    current: InvocationState | null,
+  ) => void;
   /** check an event against the current state just before applying it. */
   should_apply_event?: (current: InvocationState, event: ActionLogEvent) => boolean;
   invoke_write?: (

@@ -191,6 +191,7 @@ export type ParseAddressError = {
 export async function parseAddress(
   address: string,
 ): Promise<ParsedAddress | ParseAddressError> {
+  if (!address || !/^[\x20-\x7e]+$/.test(address)) return { error: "invalid address" };
   const wasmProcessor = await WasmProcessor.init(await getMoneroWasmBytes());
   wasmProcessor.writeToWasmMemory = (ptr, len) => {
     wasmProcessor.writeString(ptr, len, address);

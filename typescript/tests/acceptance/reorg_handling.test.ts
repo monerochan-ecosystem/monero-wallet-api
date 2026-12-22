@@ -2,6 +2,7 @@ import { test, expect, beforeAll } from "bun:test";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import {
   writeScanSettings,
+  send_raw_transaction,
   openWallets,
   cacheFileDefaultLocation,
   readCacheFileDefaultLocation,
@@ -403,7 +404,7 @@ test(
       if (!connStatus) throw new Error("connection status missing");
       expect(connStatus.last_packet.status).toBe("OK");
     } finally {
-      if (wallets) wallets.stopWorker();
+      if (wallets) await wallets.stopWorker();
       await stopNode(proc);
     }
   },
@@ -457,6 +458,8 @@ test(
         resolveSynced = resolve;
       });
 
+      let senderScannedTx = false;
+      let receiverScannedTx = false;
       let resolvePostTxSync: () => void;
       const postTxSyncPromise = new Promise<void>((resolve) => {
         resolvePostTxSync = resolve;
@@ -473,14 +476,20 @@ test(
         pathPrefix: `${REORG_DIR}/`,
         no_stats: true,
         notifyMasterChanged: async (params) => {
+          const outputs = Object.values(params.newCache.outputs);
+          // the sender must have recorded the spend
+          if (params.newCache.primary_address === address0 &&
+            outputs.some((output) => output.spent_in_tx_hash)) senderScannedTx = true;
+          // the receiver must have recorded the payment
+          if (params.newCache.primary_address === address1 &&
+            outputs.length > 0) receiverScannedTx = true;
+          // wait for both wallets before starting the reorg
+          if (senderScannedTx && receiverScannedTx) resolvePostTxSync();
           if (params.newCache.primary_address !== address0) return;
           const last = params.newCache.scanned_ranges.at(-1);
           if (last && last.end >= TOTAL_BLOCKS && !syncedCalled) {
             syncedCalled = true;
             resolveSynced();
-          }
-          if (last && last.end >= TOTAL_BLOCKS + TX_BLOCKS) {
-            resolvePostTxSync();
           }
           if (params.newCache.reorg_info) {
             capturedReorgInfo =
@@ -510,14 +519,14 @@ test(
         );
       }
       const signedTx = await wallets.wallets[0].signTransaction(unsignedTx);
-      const sendResult = await wallets.wallets[0].sendTransaction(signedTx);
+      const sendResult = await send_raw_transaction(NODE_URL, signedTx, true);
       expect(sendResult.status).toBe("OK");
       expect(sendResult.low_mixin).toBe(false);
       expect(sendResult.double_spend).toBe(false);
       expect(sendResult.fee_too_low).toBe(false);
       expect(sendResult.invalid_input).toBe(false);
       expect(sendResult.invalid_output).toBe(false);
-      expect(sendResult.not_relayed).toBe(false);
+      expect(sendResult.not_relayed).toBe(true);
       expect(sendResult.overspend).toBe(false);
       expect(sendResult.too_big).toBe(false);
 
@@ -528,10 +537,6 @@ test(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ nblocks: POP_BLOCKS }),
-      });
-      await fetch(`${NODE_URL}/flush_txpool`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
       });
       await generateBlocks(address1, POP_BLOCKS);
 
@@ -562,7 +567,7 @@ test(
       if (!connStatus) throw new Error("connection status missing");
       expect(connStatus.last_packet.status).toBe("OK");
     } finally {
-      if (wallets) wallets.stopWorker();
+      if (wallets) await wallets.stopWorker();
       await stopNode(proc);
     }
   },
@@ -624,7 +629,7 @@ test(
       await generateBlocks(address, 300);
       await syncedPromise;
     } finally {
-      if (wallets1) wallets1.stopWorker();
+      if (wallets1) await wallets1.stopWorker();
       await stopNode(proc1);
     }
 
@@ -654,7 +659,7 @@ test(
         await readConnectionStatusDefaultLocation(SCAN_SETTINGS_PATH);
       expect(connStatus?.last_packet.status).toBe("catastrophic_reorg");
     } finally {
-      if (wallets2) wallets2.stopWorker();
+      if (wallets2) await wallets2.stopWorker();
       await stopNode(proc2);
     }
   },

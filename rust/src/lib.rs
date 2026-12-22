@@ -62,13 +62,8 @@ mod your_program {
     unsafe { yours::output(value.as_ptr(), value.len()) };
   }
   pub fn input_string(length: usize) -> String {
-    let mut vec = Vec::with_capacity(length);
-
-    unsafe {
-      vec.set_len(length);
-      yours::input(vec.as_ptr(), length);
-      return String::from_utf8_unchecked(vec);
-    }
+    let bytes = input(length);
+    String::from_utf8(bytes).expect("invalid utf-8 input")
   }
   pub fn output_string(value: &str) {
     unsafe { yours::output(value.as_ptr(), value.len()) };

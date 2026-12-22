@@ -19,7 +19,7 @@ import type {
 
 const OUTPUT_DIR = "test-data/blocksbuffer/integration/output";
 
-const REMOTE_URL = "https://node.monero.fail";
+const REMOTE_URL = "https://node3.monerodevs.org:18089";
 const START_HEIGHT = 3160222;
 
 test("it1: remote node, barebones coordinator", async () => {

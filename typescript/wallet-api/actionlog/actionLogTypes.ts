@@ -38,6 +38,7 @@ export type ActionLogEvent = {
   address?: string;
   no_check?: boolean;
   wallet_slot?: number;
+  challenge?: string;
   context_domain?: string;
   destination_domain?: string;
   context_href?: string;
@@ -67,6 +68,7 @@ export class Invocation {
   address?: string;
   no_check?: boolean;
   wallet_slot?: number;
+  challenge?: string;
   context_domain?: string;
   destination_domain?: string;
   context_href?: string;
@@ -91,6 +93,7 @@ export class Invocation {
     address?: string;
     no_check?: boolean;
     wallet_slot?: number;
+    challenge?: string;
     context_domain?: string;
     destination_domain?: string;
     context_href?: string;
@@ -111,6 +114,7 @@ export class Invocation {
     if (init.amount !== undefined) this.amount = init.amount;
     if (init.address !== undefined) this.address = init.address;
     if (init.no_check !== undefined) this.no_check = init.no_check;
+    if (init.challenge !== undefined) this.challenge = init.challenge;
     if (init.wallet_slot !== undefined) this.wallet_slot = init.wallet_slot;
     if (init.context_domain !== undefined)
       this.context_domain = init.context_domain;
@@ -159,6 +163,7 @@ export function nowTimestamp(): string {
 }
 
 export type ToolWorkerContext = {
+  sender?: ExtensionPort["sender"];
   log: ActionLogOpened;
   getWallets?: () => unknown;
   reloadWallets?: () => void | Promise<void>;
@@ -192,6 +197,7 @@ export function advanceInvo(
   if (event.amount !== undefined) next.amount = event.amount;
   if (event.address !== undefined) next.address = event.address;
   if (event.no_check !== undefined) next.no_check = event.no_check;
+  if (event.challenge !== undefined) next.challenge = event.challenge;
   if (event.wallet_slot !== undefined) next.wallet_slot = event.wallet_slot;
   if (event.context_domain !== undefined)
     next.context_domain = event.context_domain;
@@ -205,6 +211,7 @@ export function advanceInvo(
     next.wallet_to_send_from_pa = event.wallet_to_send_from_pa;
   if (event.ok !== undefined) next.ok = event.ok;
   if (event.error !== undefined) next.error = event.error;
+  else if (event.ok === true) delete next.error;
   return next;
 }
 

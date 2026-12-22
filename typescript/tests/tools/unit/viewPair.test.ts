@@ -1,5 +1,8 @@
-import { expect, mock, test } from "bun:test";
-import { scanTransaction as scan, ViewPair } from "../../../dist/xmr3";
+import { expect, mock, spyOn, test } from "bun:test";
+import { mkdir, rm } from "node:fs/promises";
+import { parseAddress, scanTransaction as scan, ViewPair } from "../../../dist/xmr3";
+import { readEnvIndexedDB, readEnvIndexedDBLine } from "../../../wallet-api/io/indexedDB";
+import { writeEnvLineToDotEnv, writeEnvLineToDotEnvRefresh } from "../../../wallet-api/keypairs-seeds/writeKeypairs";
 
 const fixture = await Bun.file("tests/tools/unit/scan-fixture.json").json();
 
@@ -107,4 +110,77 @@ test("zero returns the primary address when ViewPair was given an integrated add
   expect(integrated).toHaveLength(106);
   const fromIntegrated = await ViewPair.create(integrated, fixture.secret_view_key);
   expect(fromIntegrated.makeSubaddress(0)).toBe(fixture.primary_address);
+});
+
+test("multi-byte UTF-8 inputs and mismatched WASM byte lengths fail cleanly", async () => {
+  const multi = "€".repeat(40);
+  expect(await parseAddress("")).toEqual({ error: "invalid address" });
+  expect(await parseAddress("4" + "\x00".repeat(94))).toEqual({ error: "invalid address" });
+  expect(await parseAddress(multi)).toEqual({ error: "invalid address" });
+  expect(await parseAddress("äöü🔥".repeat(25))).toEqual({ error: "invalid address" });
+  await expect(ViewPair.create(multi, "0".repeat(64))).rejects.toThrow(RangeError);
+  const view = await ViewPair.create(fixture.primary_address, fixture.secret_view_key);
+  expect(() => view.writeArray(0, 4, new Uint8Array(5))).toThrow(RangeError);
+  view.writeToWasmMemory = (ptr, len) => view.writeArray(ptr, len, new Uint8Array([0xff, 0xfe]));
+  expect(() => (view.tinywasi.instance.exports as any).parse_address(2)).toThrow();
+});
+
+test("dotenv writer matches exact keys and round-trips special characters in Bun and IndexedDB", async () => {
+  const folder = "test-data/env-lines";
+  await rm(folder, { recursive: true, force: true });
+  await mkdir(folder, { recursive: true });
+  const envPath = `${folder}/test.env`;
+  const expected: Record<string, string> = {
+    FOO: "3",
+    FOOBAR: "2",
+    PASSPHRASE: "alpha=beta=gamma==",
+    LEADING: "=abc",
+    HASH_DOLLAR: 'my#pass$word$$1=2"q',
+    SINGLE_Q: "it's #1 $test",
+    BOTH_Q: "it's \"both\" #1 $test",
+    BS_DOLLAR: "a\\$b",
+    SINGLE_Q_BS_N: "it's\\nsecret",
+    BT_AND_SQ: "it's `code` #1 $x",
+    NEWLINE: "line1\nline2",
+    CR_LINE: "line1\rline2",
+    EMPTY: "",
+  };
+  await writeEnvLineToDotEnv("FOO", "1", envPath);
+  for (const [k, v] of Object.entries(expected)) await writeEnvLineToDotEnv(k, v, envPath);
+  const beforeInvalid = await Bun.file(envPath).text();
+  await expect(writeEnvLineToDotEnv("BAD_QUOTES", 'a"b`c\'d', envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("BAD_BS", "foo#bar\\", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("BAD_DQ_BS_N", "it's `code`\\n1", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("BAD_BS_NL", "a\\\nb", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("BAD_DQ_BS_R", "it's `code`\\r1", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("BAD_BS_CR", "a\\\rb", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("", "val", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("A=B", "val", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("A B", "val", envPath)).rejects.toThrow();
+  await expect(writeEnvLineToDotEnv("A\nB", "val", envPath)).rejects.toThrow();
+  Bun.env.KEEP_EXISTING = "safe";
+  try {
+    await expect(writeEnvLineToDotEnvRefresh("KEEP_EXISTING", 'a"b`c\'d', envPath)).rejects.toThrow();
+    expect(Bun.env.KEEP_EXISTING).toBe("safe");
+  } finally {
+    delete Bun.env.KEEP_EXISTING;
+  }
+  const written = await Bun.file(envPath).text();
+  expect(written).toBe(beforeInvalid);
+  const keys = Object.keys(expected);
+  const bunRes = Bun.spawnSync([
+    process.execPath, `--env-file=${envPath}`, "-e",
+    `console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(keys)}.map(k => [k, Bun.env[k]]))))`,
+  ]);
+  expect(bunRes.exitCode).toBe(0);
+  expect(JSON.parse(bunRes.stdout.toString())).toEqual(expected);
+  const fileSpy = spyOn(Bun, "file").mockImplementation((path: any) => {
+    if (String(path) === ".env") return { text: async () => `# comment=ignored\n${written}` } as any;
+    throw new Error(`unexpected Bun.file path: ${path}`);
+  });
+  try {
+    expect(await readEnvIndexedDB()).toEqual(expected);
+    for (const [k, v] of Object.entries(expected)) expect(await readEnvIndexedDBLine(k)).toBe(v);
+    expect(await readEnvIndexedDBLine("MISSING_KEY")).toBe("");
+  } finally { fileSpy.mockRestore(); }
 });
